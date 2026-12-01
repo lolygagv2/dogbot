@@ -786,6 +786,8 @@ class BehaviorEventService:
                     'command_id': d.get('command_id'),
                     'reason': d.get('reason'),
                     'behavior': d.get('behavior') or None,
+                    # Dog Identity v1 C4: links the treat to its evidence stills
+                    **({'evidence_id': d['evidence_id']} if d.get('evidence_id') else {}),
                 }, self.config['treat_still_delay_s'],
                     dog_id=d.get('dog_id'), dog_name=d.get('dog_name'), id_method=d.get('id_method'))
                 self._emit_status(time.time(), force=False)

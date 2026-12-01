@@ -30,6 +30,12 @@ FACTORY_ROOTS: Dict[str, Path] = {
     'default': Path('/home/morgan/dogbot/VOICEMP3/talks/default'),
 }
 OVERRIDE_ROOT = Path('/home/morgan/dogbot/VOICEMP3/talks/_custom')
+# Dog Identity v1: owner recordings with no factory sound behind them (the
+# name call, slot id "name_call_<dog_id>"). Kept OUTSIDE the override root so
+# "reset all sounds to factory" never deletes them.
+SLOT_ROOT = Path('/home/morgan/dogbot/VOICEMP3/talks/_slots')
+import re as _re
+_SLOT_ID_RE = _re.compile(r'^name_call_[A-Za-z0-9-]{1,64}$')
 
 FACTORY_EXTENSIONS = {'.mp3', '.wav', '.m4a', '.aac'}
 ACCEPTED_UPLOAD_FORMATS = {'mp3', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'webm'}
@@ -50,8 +56,10 @@ class SoundRegistry:
     """Discovers factory sound ids and manages per-id custom overrides."""
 
     def __init__(self, factory_roots: Optional[Dict[str, Path]] = None,
-                 override_root: Optional[Path] = None):
+                 override_root: Optional[Path] = None, slot_root: Optional[Path] = None):
         self._lock = threading.RLock()
+        self.slot_root = Path(slot_root or SLOT_ROOT)
+        self._slot_root_real = os.path.realpath(str(self.slot_root))
         self.factory_roots: Dict[str, Path] = {
             g: Path(p) for g, p in (factory_roots or FACTORY_ROOTS).items()
         }
@@ -112,6 +120,12 @@ class SoundRegistry:
             return None
         return group, stem
 
+    def _slot_path(self, sound_id: str) -> Optional[Path]:
+        """File for a name_call_<dog_id> slot, or None for any other id."""
+        if not isinstance(sound_id, str) or not _SLOT_ID_RE.match(sound_id):
+            return None
+        return self.slot_root / f"{sound_id}.mp3"
+
     def _override_path(self, sound_id: str) -> Optional[Path]:
         parts = self._split_id(sound_id)
         if parts is None:
@@ -153,11 +167,17 @@ class SoundRegistry:
 
     def has_override(self, sound_id: str) -> bool:
         with self._lock:
+            slot = self._slot_path(sound_id)
+            if slot is not None:
+                return slot.is_file()
             ov = self._safe_override_path(sound_id)
             return bool(ov and ov.is_file())
 
     def resolve(self, sound_id: str) -> Optional[str]:
         with self._lock:
+            slot = self._slot_path(sound_id)
+            if slot is not None:
+                return str(slot) if slot.is_file() else None
             if sound_id not in self._factory:
                 self._scan()
                 if sound_id not in self._factory:
@@ -188,20 +208,22 @@ class SoundRegistry:
         fmt = (fmt or '').lower().lstrip('.')
         with self._lock:
             self._scan()
-            if sound_id not in self._factory:
+            slot = self._slot_path(sound_id)
+            if slot is None and sound_id not in self._factory:
                 return {'success': False, 'error': 'unknown sound id'}
             if fmt not in ACCEPTED_UPLOAD_FORMATS:
                 return {'success': False, 'error': f'unsupported format: {fmt}'}
             if not data:
                 return {'success': False, 'error': 'empty audio data'}
-            final = self._safe_override_path(sound_id)
+            final = slot if slot is not None else self._safe_override_path(sound_id)
+            root_real = self._slot_root_real if slot is not None else self._override_root_real
             if final is None:
                 return {'success': False, 'error': 'invalid override path'}
 
             try:
                 final.parent.mkdir(parents=True, exist_ok=True)
                 # Hard guard: directory we write into must be under override_root
-                if not _is_under(os.path.realpath(str(final.parent)), self._override_root_real):
+                if not _is_under(os.path.realpath(str(final.parent)), root_real):
                     return {'success': False, 'error': 'override dir outside override root'}
 
                 fd, tmp_out = tempfile.mkstemp(prefix=f".{final.stem}.", suffix='.mp3.tmp',
@@ -256,6 +278,17 @@ class SoundRegistry:
 
     def reset(self, sound_id: str) -> Dict[str, Any]:
         with self._lock:
+            slot = self._slot_path(sound_id)
+            if slot is not None:
+                removed = False
+                try:
+                    if slot.is_file():
+                        slot.unlink()
+                        removed = True
+                        logger.info(f"[SOUNDS] slot removed: {sound_id}")
+                except OSError as e:
+                    return {'success': False, 'error': str(e)}
+                return {'success': True, 'id': sound_id, 'removed': removed, 'path': None}
             if sound_id not in self._factory:
                 self._scan()
                 if sound_id not in self._factory:

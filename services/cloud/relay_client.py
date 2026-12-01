@@ -114,6 +114,8 @@ class RelayClient:
             # commands keep the existing command frame (+command_id -> command_result).
             'settings_updated': self._handle_settings_updated,
             'sound_updated': self._handle_sound_updated,
+            # Dog Identity v1: the relay answers every photo_upload frame
+            'photo_upload_ack': self._handle_photo_upload_ack,
         }
 
         # Last reported camera availability, for edge-triggered alerting.
@@ -2059,21 +2061,25 @@ class RelayClient:
             self.logger.warning(f"[HTTP] download_sync failed: {e}")
             return None
 
-    def upload_media_sync(self, filepath: str, content_type: str = 'image/jpeg',
-                          timeout: float = 20.0, filename: Optional[str] = None) -> Optional[str]:
+    def upload_media_sync(self, filepath: Optional[str], content_type: str = 'image/jpeg',
+                          timeout: float = 20.0, filename: Optional[str] = None,
+                          data: Optional[bytes] = None) -> Optional[str]:
         """Upload a file to the relay media store (POST /api/media/upload —
         the same endpoint the video path uses) and return an absolute
         download URL, or None. Used for treat / bark_episode stills."""
         import os
-        try:
-            with open(filepath, 'rb') as f:
-                blob = f.read()
-        except OSError as e:
-            self.logger.warning(f"[MEDIA] cannot read {filepath}: {e}")
-            return None
+        if data is not None:
+            blob = data            # in-memory image (scan crops are never written to disk)
+        else:
+            try:
+                with open(filepath, 'rb') as f:
+                    blob = f.read()
+            except OSError as e:
+                self.logger.warning(f"[MEDIA] cannot read {filepath}: {e}")
+                return None
         form = aiohttp.FormData()
         form.add_field('device_id', str(self.config.device_id))
-        form.add_field('file', blob, filename=filename or os.path.basename(filepath),
+        form.add_field('file', blob, filename=filename or os.path.basename(filepath or 'image.jpg'),
                        content_type=content_type)
         try:
             status, body = self.http_sync('POST', '/api/media/upload', data=form, timeout=timeout)
@@ -2347,6 +2353,9 @@ class RelayClient:
             self.logger.info(f"[SETTINGS] push {key} v{data.get('version')} dog={data.get('dog_id')}: {result}")
         except Exception as e:
             self.logger.error(f"[SETTINGS] push apply failed: {e}")
+
+    async def _handle_photo_upload_ack(self, data: dict):
+        self.logger.info(f"[PHOTO] photo_upload_ack {({k: v for k, v in data.items() if k != 'device_id'})}")
 
     def _dog_identity_status(self) -> dict:
         try:

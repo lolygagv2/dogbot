@@ -173,6 +173,10 @@ class DispenserService:
         self.last_beam_check = None       # dict from check_beam()
         self.last_beam_calibration = None # dict from calibrate_beam()
         self.dispense_started_mono = 0.0  # when the in-flight dispense began
+        # Dog Identity v1 (set by services/media/treat_evidence.py when the
+        # feature is on): beam-break listener and fire_mono -> evidence_id.
+        self._beam_listener = None
+        self._evidence_lookup = None
 
         # Last spec dispense_log id + confirmation — read by callers linking
         # training_attempt (spec §6: reward_dispensed reads dispensed_confirmed
@@ -438,6 +442,14 @@ class DispenserService:
         now = time.monotonic()
         self._last_beam_break_mono = now
         self._beam_breaks.append(now)
+        # Dog Identity v1: evidence stills take their time zero from here.
+        # None unless the feature is on; the listener only queues a note.
+        listener = self._beam_listener
+        if listener is not None:
+            try:
+                listener(now)
+            except Exception:
+                pass
 
     def _count_breaks_since(self, start_mono: float) -> int:
         """Debounced count of beam breaks after start_mono (20ms merge)."""
@@ -1303,7 +1315,14 @@ class DispenserService:
                         get_treat_policy().record_dispense(reason, now)
                     except Exception:
                         pass
+                    evidence_id = None
+                    if self._evidence_lookup is not None:
+                        try:
+                            evidence_id = self._evidence_lookup(fire_mono)
+                        except Exception:
+                            evidence_id = None
                     publish_reward_event('treat_dispensed', {
+                        **({'evidence_id': evidence_id} if evidence_id else {}),
                         'dog_id': dog_id,
                         'dog_name': dog_name,
                         'id_method': id_method,

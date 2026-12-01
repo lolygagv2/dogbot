@@ -16,6 +16,7 @@ camera:
   # Units are servo units, not degrees: 379 units = about 270 degrees of turn.
   pan_min: -108
   pan_max: 262
+  pan_units_per_degree: 1.405   # 379.4 units stop to stop / 270 degrees (scan_for_dogs steps 45 real degrees)
   tilt_min: 29
   tilt_max: 290
   pan_center: 46    # Live-read where camera physically looks dead-ahead on this mount (re-centered 2026-05-25)

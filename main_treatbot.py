@@ -681,6 +681,13 @@ class TreatBotMain:
             try:
                 from services.cloud.behavior_events import get_behavior_event_service
                 get_behavior_event_service().start()
+                # Dog Identity v1: treat evidence stills. Does nothing unless
+                # the robot profile sets dog_identity_enabled.
+                try:
+                    from services.media.treat_evidence import start_if_enabled
+                    start_if_enabled()
+                except Exception as e:
+                    self.logger.warning(f"treat evidence not started: {e}")
                 self.logger.info("Behavior event service started (bark_episode/intervention/settle/pacing/treat/music/mission_run/status)")
             except Exception as e:
                 self.logger.error(f"Behavior event service failed to start: {e}")

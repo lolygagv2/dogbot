@@ -565,6 +565,15 @@ class ToolDispatcher:
                                            '0,0 centre), clamped -> {pan, tilt, limit_reached}; same guards '
                                            'as look. Needs dog_identity_enabled',
                                group=MOTION, queue=True, busy_code='gimbal_busy'))
+        self.register(ToolSpec('scan_for_dogs', self._tool_scan_for_dogs, 25.0,
+                               description='{dog_id}: gimbal-only sweep, one crop per dog seen (sent as '
+                                           'photo_upload scan_crop) -> {scan_id, partial, duration_ms, '
+                                           'positions, light_level, ir_mode, detections[]}. idle / '
+                                           'silent_guardian only; 1 per 30 s. Needs dog_identity_enabled'))
+        self.register(ToolSpec('name_call', self._tool_name_call, 30.0,
+                               description='{dog_id, dog_name, fallback_url}: play the owner recording in '
+                                           'slot name_call_<dog_id>, else fallback_url -> {played, voice}. '
+                                           'Needs dog_identity_enabled'))
         self.register(ToolSpec('set_dog_override', self._tool_set_dog_override, 5.0,
                                description='{override_id, dog_id, minutes 5-720, set_by, reason}: act for this '
                                            'dog until the time runs out (RAM only). Needs dog_identity_enabled'))
@@ -862,6 +871,67 @@ class ToolDispatcher:
             return _err(code, msg)
         time.sleep(self.LOOK_SETTLE_S)
         return res
+
+    def _tool_scan_for_dogs(self, args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
+        """scan_for_dogs {dog_id} (contract C7). Refusals in the brief's order:
+        feature_disabled, rate_limited, mode_busy, gimbal_busy."""
+        rx_mono = args.get('_received_mono') or time.monotonic()
+        from core import dog_identity
+        from core.state import get_state
+        from services.perception import dog_scan
+        if not dog_identity.enabled():
+            return _err('feature_disabled', 'dog identity is switched off on this robot')
+        if dog_scan.rate_limited(rx_mono):
+            return _err('rate_limited', 'one scan per 30 s')
+        mode = get_state().get_contract_mode()
+        if mode not in ('idle', 'silent_guardian'):
+            return _err('mode_busy', f'scan is not allowed in {mode}')
+        with self._lock:
+            gate = self._gates.get(MOTION)
+        if gate is not None and gate.snapshot().get('holder'):
+            return _err('gimbal_busy', 'the robot is moving or the camera is being steered')
+        res = dog_scan.run_scan(rx_mono, args.get('dog_id'), args.get('_command_id'))
+        if not res.get('ok'):
+            code = res.get('code') or 'unavailable'
+            msg = {'gimbal_busy': 'the camera is being steered right now',
+                   'unavailable': 'camera servos are not initialised'}.get(code, code)
+            return _err(code, msg)
+        return res
+
+    def _tool_name_call(self, args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
+        """name_call {dog_id, dog_name, fallback_url} (contract C9 as amended
+        2026-12-01). The relay enforces quiet hours and the 3-per-minute limit."""
+        from core import dog_identity
+        if not dog_identity.enabled():
+            return _err('feature_disabled', 'dog identity is switched off on this robot')
+        dog = args.get('dog_id')
+        if not isinstance(dog, str) or not dog.strip():
+            return _err('invalid_value', 'dog_id is required')
+        dog = dog.strip()
+        from services.media.sound_registry import get_sound_registry
+        from services.media.usb_audio import get_usb_audio_service
+        path = get_sound_registry().resolve(f"name_call_{dog}")
+        if path:
+            res = get_usb_audio_service().play_file(path)        # same path and volume as cues
+            if not res.get('success'):
+                return _err('play_failed', str(res.get('error')))
+            voice = 'owner_recording'
+        else:
+            url = args.get('fallback_url')
+            if not url:
+                return _err('bad_request', 'no recording for this dog and no fallback_url')
+            played = self._tool_play_sound({'url': url, 'kind': 'tts'}, cancel)
+            if not played.get('ok'):
+                return played
+            voice = 'wimz_voice'
+        try:
+            from services.cloud.event_emitter import get_event_emitter
+            get_event_emitter().emit('name_call', {
+                'voice': voice, 'source': 'connector', 'command_id': args.get('_command_id')},
+                dog_id=dog, id_method='explicit', resolve_dog=False)
+        except Exception as e:
+            logger.error(f"[TOOL] name_call event not emitted: {e}")
+        return {'ok': True, 'played': True, 'voice': voice}
 
     @staticmethod
     def _tool_set_dog_override(args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:

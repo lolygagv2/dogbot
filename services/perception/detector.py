@@ -130,6 +130,15 @@ class DetectorService:
         # Camera pause state (for MANUAL mode)
         self._camera_paused = False
         self._ai_paused = False
+        # Dog Identity v1: newest dog boxes (normalised) for evidence stills,
+        # and a one-shot "detect on the next frame" request for scan_for_dogs.
+        # Neither changes what the loop does unless a scan asks.
+        self._det_lock = threading.Lock()
+        self._latest_dets = (0.0, [])            # (wall time of the frame, boxes)
+        self._oneshot_req = threading.Event()
+        self._oneshot_done = threading.Event()
+        self._oneshot_box = None
+        self._oneshot_caller = threading.Lock()
         # _last_frame holds the MAIN (stream-resolution) frame for
         # snapshots/WebRTC/recording; AI consumes the lores frame returned
         # directly by _capture_frame()
@@ -669,6 +678,73 @@ class DetectorService:
         except Exception as e:
             self.logger.error(f"Failed to set resolution: {e}")
 
+    # ---- Dog Identity v1 helpers (evidence stills, scan_for_dogs) ----
+
+    @staticmethod
+    def _normalise_boxes(frame, dogs) -> list:
+        """Detector boxes as fractions of the frame, highest conf first."""
+        h, w = frame.shape[:2]
+        out = []
+        for d in dogs or []:
+            try:
+                out.append({'x': round(max(0.0, d.x1 / w), 4), 'y': round(max(0.0, d.y1 / h), 4),
+                            'w': round(min(1.0, (d.x2 - d.x1) / w), 4),
+                            'h': round(min(1.0, (d.y2 - d.y1) / h), 4),
+                            'conf': round(float(d.confidence), 3)})
+            except Exception:
+                continue
+        out.sort(key=lambda b: -b['conf'])
+        return out
+
+    def _note_detections(self, frame, dogs) -> None:
+        try:
+            boxes = self._normalise_boxes(frame, dogs)
+            with self._det_lock:
+                self._latest_dets = (self._last_frame_time, boxes)
+        except Exception:
+            pass
+
+    def get_latest_detections(self, max_age_s: float = 0.3) -> Optional[list]:
+        """Newest detector output, or None when it is older than max_age_s
+        (always None in idle / manual, where no inference runs)."""
+        with self._det_lock:
+            t, boxes = self._latest_dets
+        if t <= 0 or time.time() - t > max_age_s:
+            return None
+        return [dict(b) for b in boxes]
+
+    def _serve_oneshot(self, frame, dogs, ran_ai: bool) -> None:
+        """Loop thread. Answer a request_detection(): dog boxes for THIS frame
+        plus a copy of its main-stream image. In idle / manual it runs one
+        detection-only inference; nothing is published and no state changes."""
+        box = None
+        try:
+            if not self._ai_paused:
+                if not ran_ai:
+                    dogs = self.ai.process_frame(frame, skip_behavior=True)[0]
+                with self._frame_lock:
+                    image = self._last_frame.copy() if self._last_frame is not None else None
+                    taken = self._last_frame_time
+                if image is not None:
+                    box = {'frame': image, 'boxes': self._normalise_boxes(frame, dogs), 'time': taken}
+        except Exception as e:
+            self.logger.warning(f"one-shot detection failed: {e}")
+        self._oneshot_box = box
+        self._oneshot_req.clear()
+        self._oneshot_done.set()
+
+    def request_detection(self, timeout_s: float = 1.5) -> Optional[Dict[str, Any]]:
+        """Dog boxes on the next camera frame: {'frame', 'boxes', 'time'} or
+        None (camera down, AI paused, or no answer in time). Any thread."""
+        with self._oneshot_caller:
+            self._oneshot_done.clear()
+            self._oneshot_box = None
+            self._oneshot_req.set()
+            if not self._oneshot_done.wait(timeout_s):
+                self._oneshot_req.clear()
+                return None
+            return self._oneshot_box
+
     def get_last_frame(self) -> Optional[np.ndarray]:
         """Get last captured frame for snapshots (thread-safe)"""
         with self._frame_lock:
@@ -887,6 +963,12 @@ class DetectorService:
                     # No AI in IDLE/MANUAL modes - just capture frames for WebRTC
                     # Frame is already captured and stored via _capture_frame()
                     pass
+
+                ran_ai = (run_full_ai or lightweight_ai_mode) and not self._ai_paused
+                if ran_ai:
+                    self._note_detections(frame, dogs)
+                if self._oneshot_req.is_set():
+                    self._serve_oneshot(frame, dogs, ran_ai)
 
                 # Update FPS
                 self.frame_count += 1

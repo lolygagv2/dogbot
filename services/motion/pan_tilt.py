@@ -73,6 +73,7 @@ class PanTiltService:
         self.COACH_PAN_LIMITS = (55, 145)
         self.COACH_TILT_LIMITS = (25, 85)
         self._tilt_down_sign = 1.0  # +1: larger tilt = down (default); -1: larger tilt = up
+        self.pan_units_per_degree = 1.0
 
         # Load gimbal config from robot profile
         try:
@@ -92,6 +93,8 @@ class PanTiltService:
                 # The nudge/tracking math was written for 'down'; keep that as
                 # default so unflagged units behave exactly as before.
                 self._tilt_down_sign = -1.0 if cam.get('tilt_convention', 'down') == 'up' else 1.0
+                # Pan servo units per real degree of turn (1.0 = units are degrees)
+                self.pan_units_per_degree = float(cam.get('pan_units_per_degree', 1.0) or 1.0)
                 self.logger.info(f"Gimbal limits from config: pan={self.pan_limits}, tilt={self.tilt_limits}")
         except Exception as e:
             self.logger.warning(f"Could not load gimbal config, using defaults: {e}")
@@ -805,6 +808,72 @@ class PanTiltService:
         finally:
             self._manual_camera_control = was_manual
             self._look_lock.release()
+
+    SCAN_SPEED_DPS = 90.0        # scan_for_dogs: brisk, so a full sweep fits its 15 s limit
+
+    def _glide(self, to_pan: float, to_tilt: float, speed: float) -> None:
+        start_pan, start_tilt = self.current_pan, self.current_tilt
+        distance = max(abs(to_pan - start_pan), abs(to_tilt - start_tilt))
+        if distance < 0.2:
+            return
+        dt = 0.05
+        steps = max(1, int(distance / (speed * dt) + 0.999))
+        for i in range(1, steps + 1):
+            self._move_to_position(start_pan + (to_pan - start_pan) * i / steps,
+                                   start_tilt + (to_tilt - start_tilt) * i / steps, force=True)
+            if i < steps:
+                time.sleep(dt)
+
+    def scan_positions(self, step_degrees: float) -> list:
+        """Servo pan values for a sweep: from the look-convention pan minimum
+        (far left) every step_degrees of REAL turn, always ending on the pan
+        maximum (far right)."""
+        step = max(1.0, step_degrees * self.pan_units_per_degree)
+        left, right = float(self.pan_limits[1]), float(self.pan_limits[0])   # higher servo value = left
+        out, p = [], left
+        while p > right + 0.5:
+            out.append(p)
+            p -= step
+        out.append(right)
+        return out
+
+    def scan_sweep(self, step_degrees: float, settle_s: float, deadline_mono: float,
+                   at_position) -> Dict[str, Any]:
+        """Gimbal-only sweep for scan_for_dogs (Dog Identity v1 C7). Holds
+        auto-tracking off, tilts to centre, visits scan_positions() calling
+        at_position(index, offsets) after each settle, then ALWAYS returns to
+        where it started and restores tracking. Stops early (partial) at
+        deadline_mono. Returns {'ok': True, 'positions', 'partial'} or
+        {'ok': False, 'code': 'gimbal_busy' | 'unavailable'}."""
+        if not self.servo_initialized or not self.servo:
+            return {'ok': False, 'code': 'unavailable'}
+        if time.time() - self._last_manual_move < self.LOOK_JOYSTICK_HOLD_S:
+            return {'ok': False, 'code': 'gimbal_busy'}
+        if not self._look_lock.acquire(blocking=False):
+            return {'ok': False, 'code': 'gimbal_busy'}
+        was_manual = self._manual_camera_control
+        p0, t0 = self.current_pan, self.current_tilt
+        visited, partial = 0, False
+        try:
+            self._manual_camera_control = True
+            for i, pan in enumerate(self.scan_positions(step_degrees)):
+                if time.monotonic() >= deadline_mono:
+                    partial = True
+                    break
+                self._glide(pan, self.center_tilt, self.SCAN_SPEED_DPS)
+                time.sleep(settle_s)
+                if time.monotonic() >= deadline_mono:
+                    partial = True
+                    break
+                at_position(i, self.offsets())
+                visited += 1
+            return {'ok': True, 'positions': visited, 'partial': partial}
+        finally:
+            try:
+                self._glide(p0, t0, self.SCAN_SPEED_DPS)
+            finally:
+                self._manual_camera_control = was_manual
+                self._look_lock.release()
 
     def set_tracking_enabled(self, enabled: bool) -> None:
         """Enable/disable tracking"""
