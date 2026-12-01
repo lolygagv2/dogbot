@@ -893,7 +893,11 @@ class BehaviorEventService:
             rc = rc_mod._relay_client
             if rc is None:
                 return None
-            return rc.upload_media_sync(res['filepath'], 'image/jpeg')
+            # The relay links a still to its event only when data.image_url is
+            # the relative download path its upload endpoint returned; it drops
+            # an absolute URL (every treat / bark event showed has_photo false).
+            from services.media.treat_evidence import relay_media_path
+            return relay_media_path(rc.upload_media_sync(res['filepath'], 'image/jpeg'))
         except Exception as e:
             logger.debug(f"[BEHAVIOR-EVENTS] still failed: {e}")
             return None
