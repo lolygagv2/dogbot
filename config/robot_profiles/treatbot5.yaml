@@ -11,8 +11,11 @@ camera:
   # Gimbal servo limits (pan_tilt.py) — calibrated 2026-05-17 via Xbox-stick sweep
   # MG996R servos; tilt convention differs from treatbot3 (pos=up, larger numbers).
   # Hit mechanical wall at tilt=57 → set tilt_min=60 (~3° safety margin).
-  pan_min: -180
-  pan_max: 268
+  # Pan stops measured 2026-12-01 (Morgan drove to each physical stop):
+  # left stop 266.6, right stop -112.8 -> limits a few units inside both.
+  # Units are servo units, not degrees: 379 units = about 270 degrees of turn.
+  pan_min: -108
+  pan_max: 262
   tilt_min: 29
   tilt_max: 290
   pan_center: 46    # Live-read where camera physically looks dead-ahead on this mount (re-centered 2026-05-25)
