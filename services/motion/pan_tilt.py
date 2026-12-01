@@ -794,22 +794,16 @@ class PanTiltService:
             to_pan = max(self.pan_limits[0], min(self.pan_limits[1], want_pan))
             to_tilt = max(self.tilt_limits[0], min(self.tilt_limits[1], want_tilt))
             limit_reached = abs(to_pan - want_pan) > 0.01 or abs(to_tilt - want_tilt) > 0.01
-            distance = max(abs(to_pan - start_pan), abs(to_tilt - start_tilt))
-            dt = 0.05
-            steps = max(1, int(distance / (self.LOOK_SPEED_DPS * dt) + 0.999))
-            for i in range(1, steps + 1):
-                if distance < 0.2:
-                    break
-                self._move_to_position(start_pan + (to_pan - start_pan) * i / steps,
-                                       start_tilt + (to_tilt - start_tilt) * i / steps, force=True)
-                if i < steps:
-                    time.sleep(dt)
+            # The relay waits 6 s for look_at; at look speed a stop-to-stop
+            # move takes 12 s, so this uses the scan speed (about 4 s).
+            self._glide(to_pan, to_tilt, self.LOOK_AT_SPEED_DPS)
             return {'ok': True, **self.offsets(), 'limit_reached': bool(limit_reached)}
         finally:
             self._manual_camera_control = was_manual
             self._look_lock.release()
 
     SCAN_SPEED_DPS = 90.0        # scan_for_dogs: brisk, so a full sweep fits its 15 s limit
+    LOOK_AT_SPEED_DPS = 90.0     # look_at: any move done inside the relay's 6 s wait
 
     def _glide(self, to_pan: float, to_tilt: float, speed: float) -> None:
         start_pan, start_tilt = self.current_pan, self.current_tilt

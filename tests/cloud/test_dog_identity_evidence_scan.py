@@ -97,7 +97,7 @@ def test_a1_three_stills_on_time_with_metadata_then_sent_oldest_first():
         assert abs(m['offset_ms'] - want) <= 150, (stem, m['offset_ms'])
         assert set(m) == {'kind', 'evidence_id', 'index', 'offset_ms', 'light_level', 'ir_mode',
                           'pan_deg', 'tilt_deg', 'detections'}
-        assert m['detections'] == det.boxes and m['light_level'] == 90
+        assert m['detections'] == det.boxes and m['light_level'] == 35      # 90 of 255 on the 0-100 scale
         assert (m['pan_deg'], m['tilt_deg'], m['ir_mode']) == (12.5, -3.0, False)
         assert jpeg_size((tmp / f"{stem}.jpg").read_bytes()) == (1024, 576)      # long edge 1024
     # relay down: nothing leaves, everything stays queued

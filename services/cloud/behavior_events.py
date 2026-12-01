@@ -983,7 +983,12 @@ class BehaviorEventService:
         # dog_identity_enabled:true while the flag is on; nothing while off.
         try:
             from core.dog_identity import status_fields
-            out.update(status_fields(session, selected))
+            extra = status_fields(session, selected)
+            out.update(extra)
+            # Relay brief 2026-12-01: light_level on a 0-100 scale. Only while
+            # the flag is on, so the flag-off report is exactly as before (0-255).
+            if extra and out.get('light_level') is not None:
+                out['light_level'] = int(max(0, min(100, round(out['light_level'] * 100.0 / 255.0))))
         except Exception:
             pass
         return out

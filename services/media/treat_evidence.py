@@ -60,14 +60,15 @@ def encode_jpeg(frame, long_edge_px: int) -> Optional[bytes]:
 
 
 def light_level(frame) -> Optional[int]:
-    """Same value the status report sends (mean frame brightness, 0-255)."""
+    """Mean frame brightness on the 0-100 scale the relay asked for
+    (2026-12-01); the status report sends the same scale while the flag is on."""
     try:
         if frame.ndim == 3:
             b, g, r = frame[..., 0], frame[..., 1], frame[..., 2]
             lum = 0.114 * b.mean() + 0.587 * g.mean() + 0.299 * r.mean()
         else:
             lum = float(frame.mean())
-        return int(max(0, min(255, round(float(lum)))))
+        return int(max(0, min(100, round(float(lum) * 100.0 / 255.0))))
     except Exception:
         return None
 

@@ -251,6 +251,10 @@ class RelayClient:
 
             # Request dog profiles from cloud
             await self.request_profiles()
+            # Dog Identity v1: pick up name-call recordings made while offline
+            # (a few seconds later, once the profiles have arrived)
+            asyncio.get_running_loop().call_later(
+                8.0, lambda: asyncio.ensure_future(self._sync_name_calls()))
 
             # Tell the relay/app how to reach us — including the local-AP
             # credentials — so the app can offer "switch to local mode" when
@@ -2388,8 +2392,70 @@ class RelayClient:
             self.logger.error(f"[SOUNDS] download failed for {sound_id}")
             return
         fmt = (data.get('format') or url.rsplit('.', 1)[-1].split('?')[0] or 'mp3').lower()
+        fmt = self._audio_format(fmt, data.get('file'), audio)
         res = await loop.run_in_executor(None, lambda: reg.replace(sound_id, audio, fmt))
         self.logger.info(f"[SOUNDS] replace {sound_id}: {res}")
+
+    _AUDIO_FORMATS = ('mp3', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'webm')
+
+    @classmethod
+    def _audio_format(cls, fmt: str, file_name, audio: bytes) -> str:
+        """A usable audio format: the one given, else the file name's
+        extension, else read from the bytes. (Sound URLs such as
+        /api/sounds/file/<dog>/<sound_id> carry no extension.)"""
+        if fmt in cls._AUDIO_FORMATS:
+            return fmt
+        ext = str(file_name or '').rsplit('.', 1)[-1].lower()
+        if ext in cls._AUDIO_FORMATS:
+            return ext
+        head = bytes(audio[:12])
+        if head[:4] == b'RIFF':
+            return 'wav'
+        if head[:4] == b'OggS':
+            return 'ogg'
+        if head[4:8] == b'ftyp':
+            return 'm4a'
+        if head[:4] == b'\x1aE\xdf\xa3':
+            return 'webm'
+        return 'mp3'
+
+    async def _sync_name_calls(self) -> None:
+        """Dog Identity v1 (relay brief section 4): sound_updated is not
+        replayed on reconnect, so on connect fetch any name_call_* recording
+        (builtin false) this robot does not hold yet."""
+        try:
+            from core import dog_identity
+            if not dog_identity.enabled():
+                return
+            from core.dog_profile_manager import get_dog_profile_manager
+            from services.media.sound_registry import get_sound_registry
+            reg = get_sound_registry()
+            loop = asyncio.get_running_loop()
+            dogs = [p.dog_id for p in get_dog_profile_manager().get_all_profiles() if getattr(p, 'dog_id', None)]
+            for dog_id in dogs:
+                status, body = await self._http('GET', f'/api/dogs/{dog_id}/sounds')
+                rows = body.get('sounds') if isinstance(body, dict) else body
+                if status != 200 or not isinstance(rows, list):
+                    self.logger.warning(f"[SOUNDS] name-call sync: GET sounds for {dog_id} -> {status} "
+                                        f"{str(body)[:200]}")
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    sid = str(row.get('sound_id') or row.get('id') or '')
+                    if not sid.startswith('name_call_') or row.get('builtin') is not False:
+                        continue
+                    if reg.has_override(sid):
+                        continue
+                    audio = await self.download(row.get('url') or f'/api/sounds/file/{dog_id}/{sid}')
+                    if not audio:
+                        self.logger.warning(f"[SOUNDS] name-call sync: download failed for {sid}")
+                        continue
+                    fmt = self._audio_format(str(row.get('format') or ''), row.get('file'), audio)
+                    res = await loop.run_in_executor(None, lambda: reg.replace(sid, audio, fmt))
+                    self.logger.info(f"[SOUNDS] name-call sync {sid}: {res}")
+        except Exception as e:
+            self.logger.warning(f"[SOUNDS] name-call sync failed: {e}")
 
     # ---- commands with command_id -> command_result ------------------
 
