@@ -62,7 +62,7 @@ class FakeRelay:
     def upload_media_sync(self, filepath, content_type='image/jpeg', timeout=20.0, filename=None, data=None):
         blob = data if data is not None else open(filepath, 'rb').read()
         self.uploads.append((filename, len(blob), filepath))
-        return f"https://relay.test/media/{filename}"
+        return f"https://relay.test/api/media/download/wimz_robot_05_{filename}"
 
     def send_message(self, frame):
         self.frames.append(frame)
@@ -108,7 +108,9 @@ def test_a1_three_stills_on_time_with_metadata_then_sent_oldest_first():
     assert [svc.send_next(rc=rc) for _ in range(4)] == [True, True, True, None]
     assert [f['index'] for f in rc.frames] == [0, 1, 2]
     f = rc.frames[0]
-    assert f['type'] == 'photo_upload' and f['image_url'].endswith(f"{eid}_0.jpg") and f['evidence_id'] == eid
+    assert f['type'] == 'photo_upload' and f['evidence_id'] == eid
+    assert f['image_url'] == f"/api/media/download/wimz_robot_05_{eid}_0.jpg"      # relative, never absolute
+    assert te.relay_media_path('/api/media/download/a.jpg') == '/api/media/download/a.jpg'
     assert svc.unsent() == []
     # not acked: due again after ACK_WAIT_S, 3 attempts in all; an ack ends it
     late = time.time() + te.ACK_WAIT_S + 1
@@ -188,6 +190,7 @@ def test_c1_c2_scan_sweeps_left_to_right_returns_home_and_sends_only_crops():
     assert len(rc.frames) == 7 and [f['index'] for f in rc.frames] == list(range(1, 8))
     f = rc.frames[0]
     assert f['type'] == 'photo_upload' and f['kind'] == 'scan_crop' and f['scan_id'] == out['scan_id']
+    assert f['image_url'].startswith('/api/media/download/wimz_robot_05_')
     assert all(path is None for _n, _s, path in rc.uploads)                   # crops go from memory, never disk
     # crop = box + 25 % each side: 0.2*1.5*1280 x 0.4*1.5*720 = 384 x 432 (under 512: not upscaled)
     crop = ds.crop_box(np.zeros((720, 1280, 3), np.uint8), det.boxes[0])

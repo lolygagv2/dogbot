@@ -99,6 +99,19 @@ def relay_client():
         return None
 
 
+def relay_media_path(url: Optional[str]) -> Optional[str]:
+    """The relay accepts image_url only in the relative form its upload
+    endpoint returned (/api/media/download/<device_id>_<hex>.jpg); an
+    absolute https URL is rejected. upload_media_sync() hands back an
+    absolute URL, so cut it back to the path."""
+    if not url:
+        return None
+    if url.startswith('http://') or url.startswith('https://'):
+        from urllib.parse import urlparse
+        return urlparse(url).path or None
+    return url
+
+
 def send_photo_upload(meta: Dict[str, Any], *, filepath: Optional[str] = None,
                       data: Optional[bytes] = None, filename: str = 'image.jpg',
                       rc=None) -> bool:
@@ -108,7 +121,7 @@ def send_photo_upload(meta: Dict[str, Any], *, filepath: Optional[str] = None,
     rc = rc or relay_client()
     if rc is None or not getattr(rc, '_connected', False):
         return False
-    url = rc.upload_media_sync(filepath, 'image/jpeg', filename=filename, data=data)
+    url = relay_media_path(rc.upload_media_sync(filepath, 'image/jpeg', filename=filename, data=data))
     if not url:
         return False
     rc.send_message({'type': 'photo_upload', 'image_url': url, **meta})

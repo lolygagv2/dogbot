@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from services.media.treat_evidence import (JPEG_QUALITY, MIN_DET_CONF, encode_jpeg, ir_mode,
-                                           light_level, relay_client)
+                                           light_level, relay_client, relay_media_path)
 
 logger = logging.getLogger('DogScan')
 
@@ -99,7 +99,8 @@ def run_scan(rx_mono: float, dog_id: Optional[str], command_id: Optional[str],
     def upload(jpeg: bytes, name: str) -> Optional[str]:
         if rc is None or not getattr(rc, '_connected', False):
             return None
-        return rc.upload_media_sync(None, 'image/jpeg', filename=name, data=jpeg, timeout=8.0)
+        return relay_media_path(
+            rc.upload_media_sync(None, 'image/jpeg', filename=name, data=jpeg, timeout=8.0))
 
     def at_position(index: int, offsets: Dict[str, float]) -> None:
         shot = detector.request_detection(timeout_s=1.5)
