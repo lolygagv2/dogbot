@@ -110,6 +110,17 @@ def test_a1_three_stills_on_time_with_metadata_then_sent_oldest_first():
     f = rc.frames[0]
     assert f['type'] == 'photo_upload' and f['image_url'].endswith(f"{eid}_0.jpg") and f['evidence_id'] == eid
     assert svc.unsent() == []
+    # not acked: due again after ACK_WAIT_S, 3 attempts in all; an ack ends it
+    late = time.time() + te.ACK_WAIT_S + 1
+    assert [r[0] for r in svc.unsent(now=late)] == [f"{eid}_0", f"{eid}_1", f"{eid}_2"]
+    svc.on_ack({'type': 'photo_upload_ack', 'kind': 'treat_evidence', 'evidence_id': eid, 'index': 0,
+                'ok': True, 'photo_id': 'p-1', 'duplicate': False})
+    svc.on_ack({'type': 'photo_upload_ack', 'kind': 'treat_evidence', 'evidence_id': eid, 'index': 1,
+                'ok': False, 'photo_id': None, 'duplicate': False, 'error': 'bad_image'})
+    assert [r[0] for r in svc.unsent(now=late)] == [f"{eid}_2"]
+    doc = json.loads((tmp / f"{eid}_2.json").read_text()); doc['attempts'] = te.MAX_SEND_ATTEMPTS
+    (tmp / f"{eid}_2.json").write_text(json.dumps(doc))
+    assert svc.unsent(now=late) == []
 
 
 def test_stale_detections_send_an_empty_list_and_old_stills_are_not_sent():

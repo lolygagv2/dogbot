@@ -38,6 +38,11 @@ EVIDENCE_ROBOT_DISK_DAYS = 7
 DETECTION_MAX_AGE_S = 0.3
 UNSENT_MAX_AGE_S = 24 * 3600.0
 SEND_MIN_INTERVAL_S = 1.0
+# The relay answers each frame with photo_upload_ack {kind, index, ok, photo_id,
+# duplicate, evidence_id | scan_id, error?}. A still that is not acked is sent
+# again (the relay de-duplicates), up to this many times in all.
+ACK_WAIT_S = 30.0
+MAX_SEND_ATTEMPTS = 3
 
 
 # ------------------------------------------------------------------ shared helpers
@@ -244,7 +249,9 @@ class TreatEvidenceService:
     # ---- send ---------------------------------------------------------
 
     def unsent(self, now: Optional[float] = None) -> List[Tuple[str, Dict[str, Any]]]:
-        """(stem, sidecar) of stills not yet sent and not older than 24 h, oldest first."""
+        """(stem, sidecar) of stills the relay has not acknowledged, not older
+        than 24 h, oldest first. One already sent is due again only after
+        ACK_WAIT_S without an ack, and at most MAX_SEND_ATTEMPTS times."""
         now = now or time.time()
         rows = []
         for p in self.dir.glob('*.json'):
@@ -252,7 +259,11 @@ class TreatEvidenceService:
                 doc = json.loads(p.read_text())
             except Exception:
                 continue
-            if doc.get('sent') or now - float(doc.get('captured_at') or 0) > UNSENT_MAX_AGE_S:
+            if doc.get('acked') or now - float(doc.get('captured_at') or 0) > UNSENT_MAX_AGE_S:
+                continue
+            if int(doc.get('attempts') or 0) >= MAX_SEND_ATTEMPTS:
+                continue
+            if doc.get('sent_at') and now - float(doc['sent_at']) < ACK_WAIT_S:
                 continue
             if not (self.dir / f"{p.stem}.jpg").is_file():
                 continue
@@ -272,9 +283,27 @@ class TreatEvidenceService:
         if ok:
             doc['sent'] = True
             doc['sent_at'] = time.time()
+            doc['attempts'] = int(doc.get('attempts') or 0) + 1
             self._write_sidecar(stem, doc)
-            logger.info(f"[EVIDENCE] sent {stem}.jpg")
+            logger.info(f"[EVIDENCE] sent {stem}.jpg (attempt {doc['attempts']})")
         return ok
+
+    def on_ack(self, ack: Dict[str, Any]) -> None:
+        """photo_upload_ack for a treat_evidence still: stop re-sending it.
+        ok or duplicate = the relay has it; a rejection is final too."""
+        if ack.get('kind') != 'treat_evidence' or ack.get('evidence_id') is None:
+            return
+        stem = f"{ack.get('evidence_id')}_{ack.get('index')}"
+        path = self.dir / f"{stem}.json"
+        try:
+            doc = json.loads(path.read_text())
+        except Exception:
+            return
+        doc['acked'] = True
+        doc['ack'] = {k: ack.get(k) for k in ('ok', 'photo_id', 'duplicate', 'error')}
+        self._write_sidecar(stem, doc)
+        if not ack.get('ok'):
+            logger.warning(f"[EVIDENCE] relay rejected {stem}.jpg: {ack.get('error')}")
 
     def prune(self, now: Optional[float] = None) -> int:
         now = now or time.time()
@@ -311,6 +340,11 @@ class TreatEvidenceService:
 
 
 _service: Optional[TreatEvidenceService] = None
+
+
+def handle_ack(ack: Dict[str, Any]) -> None:
+    if _service is not None:
+        _service.on_ack(ack)
 
 
 def start_if_enabled() -> Optional[TreatEvidenceService]:

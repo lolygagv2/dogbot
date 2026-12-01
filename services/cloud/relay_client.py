@@ -2356,6 +2356,11 @@ class RelayClient:
 
     async def _handle_photo_upload_ack(self, data: dict):
         self.logger.info(f"[PHOTO] photo_upload_ack {({k: v for k, v in data.items() if k != 'device_id'})}")
+        try:
+            from services.media.treat_evidence import handle_ack
+            handle_ack(data)
+        except Exception as e:
+            self.logger.debug(f"[PHOTO] ack not applied: {e}")
 
     def _dog_identity_status(self) -> dict:
         try:
