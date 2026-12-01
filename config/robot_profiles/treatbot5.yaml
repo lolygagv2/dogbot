@@ -105,6 +105,11 @@ smart_plug:
 #   before_music    - top level: 3 s tone, then lead_s later quiet + calming music
 #   nonstop_barking - top level, barking continues: 5 s pulsed, freqs alternate
 # Each style can also take `enabled: false`. 20 kHz is audible to some people.
+# Dog Identity v1 (contract 1.0): evidence stills, dog override, scan, look_at,
+# name_call. Switched on 2026-12-01 for acceptance testing (Morgan). Set false
+# (or remove) to get exactly the pre-feature behaviour, e.g. for the Dec 9-10 demo.
+dog_identity_enabled: true
+
 ultrasonic_enabled: true    # enabled 2026-11-12 (Morgan); other units have no tweeter
 ultrasonic:
   cooldown_s: 20        # between any two bursts; floor is 20 s (ultrasonic.py)
