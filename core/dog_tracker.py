@@ -6,9 +6,11 @@ with smart persistence and fallback rules.
 
 Identification Priority:
 1. ARUCO marker (100% certain)
-2. Color match with single dog (high confidence)
-3. Color match with multiple dogs (uncertain - show generic)
-4. No match (show "Unknown Dog")
+2. Persistence from a recent marker read (same box / very close)
+3. No match (show "Unknown Dog")
+
+Coat colour never names a dog: dogs in one home can look alike (Elsa and
+Bezik are both white), and a colour guess was once shipped as a marker read.
 """
 
 import logging
@@ -34,7 +36,7 @@ class DogTracker:
     """Smart dog tracking with ArUco persistence rules"""
 
     # id_methods that mean "we positively know who this is"
-    CONFIRMED_METHODS = ('aruco', 'color')
+    CONFIRMED_METHODS = ('aruco',)
 
     def __init__(self, config: dict):
         """Initialize dog tracker with config"""
@@ -87,6 +89,16 @@ class DogTracker:
         """Update the list of valid dog IDs (Rule 1 - user configurable)"""
         self.valid_dog_ids = {dog['marker_id']: dog['id'] for dog in dog_list}
         self.dog_names = {v: k for k, v in self.valid_dog_ids.items()}
+
+    def _note_marker_read(self, dog_name: str):
+        """A marker mapped to this dog was read in THIS frame. The only feed
+        for the relay's id_method "qr" (ROBOT-STATE v2 A2): persistence and any
+        other inference must never reach it."""
+        try:
+            from core.state import get_state
+            get_state().update_aruco_dog(dog_name)
+        except Exception as e:
+            logger.debug(f"marker read not recorded: {e}")
 
     def _notify_unknown_markers(self, unknown_markers: list, current_time: float):
         """Publish event for unregistered ArUco markers so app can prompt to add profile"""
@@ -156,6 +168,7 @@ class DogTracker:
                 # Direct ArUco detection - highest confidence
                 dog_name = self.valid_dog_ids[dog_id]
                 assignments[idx] = dog_name
+                self._note_marker_read(dog_name)
                 # Rule 2: Update persistence tracking
                 id_method = "aruco" if HAS_PROFILE_MANAGER else "aruco"
                 self._update_tracking(dog_id, bbox, current_time, confidence=1.0, id_method=id_method)
@@ -165,7 +178,8 @@ class DogTracker:
                 self._drop_generic_entries_for(bbox, idx)
 
             else:
-                # No marker found - try color-based identification first
+                # No marker found in the box by the tracker's own map - ask the
+                # profile manager, but accept only ITS marker match (never colour)
                 id_result = None
                 if self._profile_manager and self._last_frame is not None:
                     id_result = self._profile_manager.identify_dog(
@@ -174,10 +188,10 @@ class DogTracker:
                         aruco_markers=aruco_markers
                     )
 
-                    if id_result and id_result.method.value in ("aruco", "color"):
-                        # High confidence identification (ARUCO or unique color)
+                    if id_result and id_result.method.value == "aruco":
                         dog_name = id_result.dog_name.lower()
                         assignments[idx] = dog_name
+                        self._note_marker_read(dog_name)
                         # Find marker_id for this dog if we have it
                         marker_id = self.dog_names.get(dog_name, hash(dog_name) % 10000)
                         self._update_tracking(
@@ -278,6 +292,7 @@ class DogTracker:
             marker_id = valid_markers[0][0]
             dog_name = self.valid_dog_ids.get(marker_id)
             if dog_name:
+                self._note_marker_read(dog_name)
                 # Update tracking for this dog
                 self._update_tracking(marker_id, bbox, current_time, confidence=0.9)
                 return dog_name
