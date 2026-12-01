@@ -59,6 +59,7 @@ PASSIVE_COMMANDS = frozenset({
     'sg_config', 'sg_status_pull', 'audio_volume', 'set_volume', 'set_video_quality', 'audio_loop',
     'treat_counter_reset', 'treat_counter_set', 'smart_plug', 'local_mode', 'cloud_mode',
     'start_update',
+    'set_dog_override', 'clear_dog_override',
 })
 
 

@@ -478,6 +478,8 @@ class RelayClient:
                             # treats_level, dispenser_state_since — add-only,
                             # absent when dispenser_beam_truth_enabled is off
                             **self._get_dispenser_status_fields(),
+                            # Dog Identity v1 (C3, C14): nothing while the flag is off
+                            **self._dog_identity_status(),
                         },
                         'timestamp': datetime.utcnow().isoformat() + "Z"
                     })
@@ -2345,6 +2347,13 @@ class RelayClient:
             self.logger.info(f"[SETTINGS] push {key} v{data.get('version')} dog={data.get('dog_id')}: {result}")
         except Exception as e:
             self.logger.error(f"[SETTINGS] push apply failed: {e}")
+
+    def _dog_identity_status(self) -> dict:
+        try:
+            from core.dog_identity import status_fields
+            return status_fields(self.state.get_session_dog_id(), self.state.get_current_dog_id())
+        except Exception:
+            return {}
 
     async def _handle_sound_updated(self, data: dict):
         """{type:"sound_updated", sound_id, url|null, format?} -> override / reset."""

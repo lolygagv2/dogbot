@@ -569,6 +569,8 @@ def resolve_relay_dog(dog_id=None, dog_name=None, aruco_id=None, id_method=None)
          the robot infers by itself is ever explicit.       -> "explicit"
       A2 a marker (ArUco / QR) mapped to a dog profile was read within the
          last 5000 ms                                        -> "qr"
+      Dog Identity v1 C2: an active override replaces every match below
+         this line (never A1 or A2)                          -> "override"
       A3 session_dog_id is not null                          -> "session"
       A4 selected_dog_id is not null                         -> "owner_selected"
       A5 exactly one dog profile exists                      -> "sole_dog"
@@ -607,6 +609,16 @@ def resolve_relay_dog(dog_id=None, dog_name=None, aruco_id=None, id_method=None)
         if dog_id or dog_name or aruco_id is not None:
             own = mgr.resolve_app_dog_id(dog_id=dog_id, dog_name=dog_name, aruco_id=aruco_id)
         return (own if own in fresh else fresh[0]), 'qr'
+
+    # Dog Identity v1: an active override stands in for the session /
+    # selected dog. None unless one is set (never while the flag is off).
+    try:
+        from core.dog_identity import override_dog_id
+        ov = override_dog_id()
+    except Exception:
+        ov = None
+    if ov:
+        return (mgr.resolve_app_dog_id(dog_id=ov) or str(ov)), 'override'
 
     # A3 / A4
     session = state.get_session_dog_id()

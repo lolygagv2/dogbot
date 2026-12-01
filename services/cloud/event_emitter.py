@@ -32,7 +32,9 @@ logger = logging.getLogger('EventEmitter')
 
 EVENT_TYPES = ('bark_episode', 'intervention', 'settle', 'pacing', 'departure',
                'arrival', 'treat', 'music', 'mission_run', 'status', 'mode_change',
-               'trick_attempt', 'coach_session')
+               'trick_attempt', 'coach_session',
+               # Dog Identity v1 (C11), only ever emitted with the flag on
+               'dog_override', 'dog_scan', 'name_call')
 
 # Written to wimz.db as native rows. intervention/treat/music/status are
 # already covered by sg_intervention / dispense_log / audio / telemetry.

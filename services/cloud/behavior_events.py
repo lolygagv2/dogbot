@@ -971,12 +971,20 @@ class BehaviorEventService:
             asleep = bool(is_asleep())
         except Exception:
             pass
-        return {'battery': battery, 'mode': mode, 'asleep': asleep,
-                'selected_dog_id': selected, 'selected_dog_changed_locally': local,
-                'session_dog_id': session,
-                'treats_remaining': treats, 'docked': docked,
-                'light_level': self.frame_brightness(),
-                **dispenser_fields}
+        out = {'battery': battery, 'mode': mode, 'asleep': asleep,
+               'selected_dog_id': selected, 'selected_dog_changed_locally': local,
+               'session_dog_id': session,
+               'treats_remaining': treats, 'docked': docked,
+               'light_level': self.frame_brightness(),
+               **dispenser_fields}
+        # Dog Identity v1 (C3, C14): 7 override / active-dog fields and
+        # dog_identity_enabled:true while the flag is on; nothing while off.
+        try:
+            from core.dog_identity import status_fields
+            out.update(status_fields(session, selected))
+        except Exception:
+            pass
+        return out
 
     def _emit_status(self, now: float, force: bool) -> None:
         st = self.read_status()
@@ -990,6 +998,9 @@ class BehaviorEventService:
                    or st.get('selected_dog_changed_locally') != prev.get('selected_dog_changed_locally')
                    or st.get('session_dog_id') != prev.get('session_dog_id')
                    or st.get('dispenser_state') != prev.get('dispenser_state')
+                   or st.get('override_id') != prev.get('override_id')
+                   or st.get('active_dog_id') != prev.get('active_dog_id')
+                   or st.get('dog_identity_enabled') != prev.get('dog_identity_enabled')
                    or (st['battery'] is not None and prev.get('battery') is not None
                        and abs(st['battery'] - prev['battery']) >= self.config['status_battery_delta']))
         if not (force or changed):

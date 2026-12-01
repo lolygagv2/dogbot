@@ -389,7 +389,14 @@ class StateManager:
         with self._lock:
             if self._last_aruco_dog_id and (time.time() - self._last_aruco_time) < aruco_ttl:
                 return self._last_aruco_dog_id
-            for d in (self._coach_dog_id, self._session_dog_id, self._current_dog_id):
+            # Dog Identity v1: an active override sits ahead of the session
+            # dog (contract C2). None unless one is set.
+            try:
+                from core.dog_identity import override_dog_id
+                override = override_dog_id()
+            except Exception:
+                override = None
+            for d in (self._coach_dog_id, override, self._session_dog_id, self._current_dog_id):
                 if d and self._is_real_dog_id(d):
                     return d
             return None

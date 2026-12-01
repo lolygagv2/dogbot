@@ -769,6 +769,43 @@ class PanTiltService:
             self._manual_camera_control = was_manual
             self._look_lock.release()
 
+    def look_to(self, pan_deg: float, tilt_deg: float) -> Dict[str, Any]:
+        """Absolute camera move for an assistant (relay `look_at`, Dog
+        Identity v1 C8). Same convention as offsets(): pan + = right,
+        tilt + = up, 0,0 = centre. Clamped at the limits look_step enforces,
+        same speed, same gimbal_busy guards. Returns {'ok': True, pan, tilt,
+        limit_reached} or {'ok': False, 'code': 'gimbal_busy' | 'unavailable'}.
+        """
+        if not self.servo_initialized or not self.servo:
+            return {'ok': False, 'code': 'unavailable'}
+        if time.time() - self._last_manual_move < self.LOOK_JOYSTICK_HOLD_S:
+            return {'ok': False, 'code': 'gimbal_busy'}
+        if not self._look_lock.acquire(blocking=False):
+            return {'ok': False, 'code': 'gimbal_busy'}
+        was_manual = self._manual_camera_control
+        try:
+            self._manual_camera_control = True       # hold auto-tracking off during the move
+            start_pan, start_tilt = self.current_pan, self.current_tilt
+            want_pan = self.center_pan - pan_deg                              # higher pan = left
+            want_tilt = self.center_tilt - tilt_deg * self._tilt_down_sign
+            to_pan = max(self.pan_limits[0], min(self.pan_limits[1], want_pan))
+            to_tilt = max(self.tilt_limits[0], min(self.tilt_limits[1], want_tilt))
+            limit_reached = abs(to_pan - want_pan) > 0.01 or abs(to_tilt - want_tilt) > 0.01
+            distance = max(abs(to_pan - start_pan), abs(to_tilt - start_tilt))
+            dt = 0.05
+            steps = max(1, int(distance / (self.LOOK_SPEED_DPS * dt) + 0.999))
+            for i in range(1, steps + 1):
+                if distance < 0.2:
+                    break
+                self._move_to_position(start_pan + (to_pan - start_pan) * i / steps,
+                                       start_tilt + (to_tilt - start_tilt) * i / steps, force=True)
+                if i < steps:
+                    time.sleep(dt)
+            return {'ok': True, **self.offsets(), 'limit_reached': bool(limit_reached)}
+        finally:
+            self._manual_camera_control = was_manual
+            self._look_lock.release()
+
     def set_tracking_enabled(self, enabled: bool) -> None:
         """Enable/disable tracking"""
         self.tracking_enabled = enabled

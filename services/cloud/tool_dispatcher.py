@@ -558,6 +558,19 @@ class ToolDispatcher:
                                            'moved_degrees}; queues behind a running move/look; gimbal_busy '
                                            'while the owner steers or a trick runs',
                                group=MOTION, queue=True, busy_code='gimbal_busy'))
+        # Dog Identity v1 (contract 1.0). Refused with feature_disabled unless
+        # the robot profile sets dog_identity_enabled.
+        self.register(ToolSpec('look_at', self._tool_look_at, 25.0,
+                               description='Absolute camera move: {pan_deg, tilt_deg} (pan + right, tilt + up, '
+                                           '0,0 centre), clamped -> {pan, tilt, limit_reached}; same guards '
+                                           'as look. Needs dog_identity_enabled',
+                               group=MOTION, queue=True, busy_code='gimbal_busy'))
+        self.register(ToolSpec('set_dog_override', self._tool_set_dog_override, 5.0,
+                               description='{override_id, dog_id, minutes 5-720, set_by, reason}: act for this '
+                                           'dog until the time runs out (RAM only). Needs dog_identity_enabled'))
+        self.register(ToolSpec('clear_dog_override', self._tool_clear_dog_override, 5.0,
+                               description='{cleared_by}: end the dog override -> {cleared}. '
+                                           'Needs dog_identity_enabled'))
         self.register(ToolSpec('go_to', self._tool_go_to, 5.0,
                                description='Navigate to a named place (not supported yet)', group=MOTION))
         self.register(ToolSpec('listen', self._tool_listen, self.LISTEN_MAX_S + 15.0,
@@ -823,6 +836,71 @@ class ToolDispatcher:
 
     LOOK_SETTLE_S = 0.25
 
+    # ------------------------------------------------------------- Dog Identity v1
+
+    def _tool_look_at(self, args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
+        """look_at {pan_deg, tilt_deg} (contract C8): absolute, clamped."""
+        from core import dog_identity
+        if not dog_identity.enabled():
+            return _err('feature_disabled', 'dog identity is switched off on this robot')
+        try:
+            pan_deg, tilt_deg = float(args.get('pan_deg')), float(args.get('tilt_deg'))
+        except (TypeError, ValueError):
+            return _err('invalid_value', 'pan_deg and tilt_deg must be numbers')
+        if pan_deg != pan_deg or tilt_deg != tilt_deg:        # NaN
+            return _err('invalid_value', 'pan_deg and tilt_deg must be numbers')
+        try:
+            from services.motion.pan_tilt import get_pantilt_service
+            pt = get_pantilt_service()
+        except Exception as e:
+            return _err('unavailable', f'pan/tilt service not available: {e}')
+        res = pt.look_to(pan_deg, tilt_deg)
+        if not res.get('ok'):
+            code = res.get('code') or 'unavailable'
+            msg = {'gimbal_busy': 'the camera is being steered right now',
+                   'unavailable': 'camera servos are not initialised'}.get(code, code)
+            return _err(code, msg)
+        time.sleep(self.LOOK_SETTLE_S)
+        return res
+
+    @staticmethod
+    def _tool_set_dog_override(args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
+        """set_dog_override (contract C2, C3). RAM only; selected_dog_id is not touched."""
+        from core import dog_identity
+        from core.state import get_state
+        if not dog_identity.enabled():
+            return _err('feature_disabled', 'dog identity is switched off on this robot')
+        minutes = args.get('minutes')
+        if (isinstance(minutes, bool) or not isinstance(minutes, int)
+                or not dog_identity.OVERRIDE_MIN_MINUTES <= minutes <= dog_identity.OVERRIDE_MAX_MINUTES):
+            return _err('invalid_minutes', 'minutes must be an integer from 5 to 720')
+        dog = args.get('dog_id')
+        reason = args.get('reason')
+        override_id = args.get('override_id')
+        if not isinstance(dog, str) or not dog.strip():
+            return _err('invalid_value', 'dog_id is required')
+        if not isinstance(override_id, str) or not override_id.strip():
+            return _err('invalid_value', 'override_id is required')
+        if (not isinstance(reason, str) or not reason.strip()
+                or len(reason) > dog_identity.OVERRIDE_REASON_MAX_CHARS):
+            return _err('invalid_value', 'reason is required, 1 to 120 characters')
+        out = dog_identity.get_dog_override().set(
+            override_id.strip(), dog.strip(), minutes, str(args.get('set_by') or 'assistant'), reason)
+        st = get_state()
+        out['active_dog_id'], out['active_dog_source'] = dog_identity.active_dog(
+            st.get_session_dog_id(), st.get_current_dog_id())
+        out['ok'] = True
+        return out
+
+    @staticmethod
+    def _tool_clear_dog_override(args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
+        """clear_dog_override {cleared_by} -> {cleared}. Nothing emitted when none is active."""
+        from core import dog_identity
+        if not dog_identity.enabled():
+            return _err('feature_disabled', 'dog identity is switched off on this robot')
+        cleared = dog_identity.get_dog_override().clear(str(args.get('cleared_by') or 'owner_app'))
+        return {'ok': True, 'cleared': bool(cleared)}
+
     @staticmethod
     def _tool_turn_calibrate(args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
         from services.motion.relay_move import get_relay_move
@@ -974,6 +1052,14 @@ class ToolDispatcher:
         # selected_dog_changed_locally: true for a select_dog over the local /
         # AP connection, false for one from the relay (whatever the value).
         transport = args.get('_transport')
+        # Dog Identity v1 C3: a DIFFERENT selected dog ends an active override
+        # (the same value again, e.g. a re-send on reconnect, does not).
+        try:
+            from core import dog_identity
+            if dog_identity.override_dog_id() is not None:
+                dog_identity.get_dog_override().on_dog_selected(dog, st.get_current_dog_id())
+        except Exception as e:
+            logger.debug(f"[TOOL] select_dog override check: {e}")
         st.set_current_dog(dog, name, changed_locally={'local': True, 'relay': False}.get(transport))
         return {'ok': True, 'selected_dog_id': st.get_current_dog_id()}
 

@@ -81,6 +81,15 @@ def resolve_voice_file(
         candidates.append(aruco)
     if is_real_dog_id(coach):
         candidates.append(coach)
+    # Dog Identity v1: an active override acts as the selected dog, ahead of
+    # the session dog (contract C2). None unless one is set.
+    try:
+        from core.dog_identity import override_dog_id
+        override = override_dog_id()
+    except Exception:
+        override = None
+    if is_real_dog_id(override):
+        candidates.append(override)
     if is_real_dog_id(session):
         candidates.append(session)
     if is_real_dog_id(current):
