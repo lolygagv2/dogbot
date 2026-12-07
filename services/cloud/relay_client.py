@@ -474,6 +474,10 @@ class RelayClient:
                             # the relay's latest.version (plain string equality)
                             # to decide whether to offer an update.
                             'sw_version': self._get_sw_version(),
+                            # Beam truth (2026-12-06): dispenser_state,
+                            # treats_level, dispenser_state_since — add-only,
+                            # absent when dispenser_beam_truth_enabled is off
+                            **self._get_dispenser_status_fields(),
                         },
                         'timestamp': datetime.utcnow().isoformat() + "Z"
                     })
@@ -1889,6 +1893,13 @@ class RelayClient:
             self._thread.join(timeout=5.0)
 
         self.logger.info("Relay client stopped")
+
+    def _get_dispenser_status_fields(self) -> Dict[str, Any]:
+        try:
+            from services.reward.dispenser import get_dispenser_service
+            return get_dispenser_service().dispenser_status_fields()
+        except Exception:
+            return {}
 
     def _get_treats_remaining(self) -> int:
         """Get actual treats remaining from dispenser service"""

@@ -6313,11 +6313,15 @@ async def telemetry_contract():
 
     # Get treat count from dispenser
     treats_remaining = 0
+    dispenser_fields = {}
     if dispenser:
         status = dispenser.get_status()
         treats_remaining = status.get("treats_remaining", 0)
+        # Beam truth: dispenser_state / treats_level / dispenser_state_since
+        dispenser_fields = dispenser.dispenser_status_fields()
 
     return {
+        **dispenser_fields,
         "battery": round(battery_pct, 1),
         "temperature": state.hardware.cpu_temp or 0,
         "mode": state.get_mode().value,

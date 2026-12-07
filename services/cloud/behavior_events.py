@@ -940,6 +940,7 @@ class BehaviorEventService:
 
     def read_status(self) -> Dict[str, Any]:
         battery, docked, treats, mode = None, None, None, None
+        dispenser_fields: Dict[str, Any] = {}
         try:
             from services.power.battery_monitor import get_battery_monitor
             bm = get_battery_monitor()
@@ -949,7 +950,11 @@ class BehaviorEventService:
             pass
         try:
             from services.reward.dispenser import get_dispenser_service
-            treats = int(get_dispenser_service().treats_remaining)
+            disp = get_dispenser_service()
+            treats = int(disp.treats_remaining)
+            # Beam truth: dispenser_state / treats_level / dispenser_state_since
+            # (empty dict when the switch is off -> payload unchanged)
+            dispenser_fields = disp.dispenser_status_fields()
         except Exception:
             pass
         asleep, selected, session, local = False, None, None, False
@@ -970,7 +975,8 @@ class BehaviorEventService:
                 'selected_dog_id': selected, 'selected_dog_changed_locally': local,
                 'session_dog_id': session,
                 'treats_remaining': treats, 'docked': docked,
-                'light_level': self.frame_brightness()}
+                'light_level': self.frame_brightness(),
+                **dispenser_fields}
 
     def _emit_status(self, now: float, force: bool) -> None:
         st = self.read_status()
@@ -983,6 +989,7 @@ class BehaviorEventService:
                    or st.get('selected_dog_id') != prev.get('selected_dog_id')
                    or st.get('selected_dog_changed_locally') != prev.get('selected_dog_changed_locally')
                    or st.get('session_dog_id') != prev.get('session_dog_id')
+                   or st.get('dispenser_state') != prev.get('dispenser_state')
                    or (st['battery'] is not None and prev.get('battery') is not None
                        and abs(st['battery'] - prev['battery']) >= self.config['status_battery_delta']))
         if not (force or changed):
