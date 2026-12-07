@@ -840,12 +840,15 @@ async def dispense_treat(request: TreatRequest):
         # Run off the event loop: a dispense blocks for up to ~35s through the
         # retry ladder, and calling it inline froze the whole API — no second
         # tap (or any other request) could even be received until it finished.
+        result = None
         if count == 1:
-            success = await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 dispenser.dispense_treat,
                 dog_id=request.dog_id,
                 reason=request.reason
             )
+            # DispenseResult (beam truth) is truthy only when a treat came out
+            success = bool(result)
             dispensed = 1 if success else 0
         else:
             dispensed = await asyncio.to_thread(
@@ -874,8 +877,18 @@ async def dispense_treat(request: TreatRequest):
                             "cap": ref['cap'], "resets_at": ref['resets_at'],
                             "message": ref['message']})
             elif getattr(dispenser, 'empty_or_jammed', False):
-                out.update({"refused": False, "code": "dispenser_empty",
+                code = ("dispenser_jammed"
+                        if getattr(result, 'dispenser_state', None) == 'jammed'
+                        else "dispenser_empty")
+                out.update({"refused": False, "code": code,
                             "message": "Carousel empty or jammed"})
+                if getattr(result, 'confirmed', None) is False:
+                    out["failure_reason"] = code
+        if getattr(result, 'confirmed', None) is not None:
+            # Beam truth: add-only keys
+            out.update({"confirmed": result.confirmed,
+                        "treats_counted": result.treats_counted,
+                        "dispenser_state": result.dispenser_state})
         return out
 
     except Exception as e:
@@ -4088,11 +4101,16 @@ async def websocket_control(websocket: WebSocket):
                         "message": "Dispense cancelled"
                     })
                 else:
-                    dispenser.dispense_treat(reason="websocket_command")
-                    await websocket.send_json({
+                    result = dispenser.dispense_treat(reason="websocket_command")
+                    ack = {
                         "type": "treat_ack",
                         "message": "Treat dispensed"
-                    })
+                    }
+                    if getattr(result, 'confirmed', None) is not None:
+                        ack.update({"confirmed": result.confirmed,
+                                    "treats_counted": result.treats_counted,
+                                    "dispenser_state": result.dispenser_state})
+                    await websocket.send_json(ack)
 
             elif command == "treat_unjam":
                 # Anti-jam wiggle sequence

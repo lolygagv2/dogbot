@@ -769,19 +769,27 @@ class ToolDispatcher:
             logger.info(f"[TOOL] dispense_treat waited {waited:.1f}s for speech to finish")
         ok = d.dispense_treat(dog_id=args.get('dog_id'), dog_name=args.get('dog_name'),
                               reason=reason, command_id=args.get('_command_id'))
+        # Beam truth (DispenseResult): add-only confirmed / treats_counted /
+        # dispenser_state on every reply
+        extra = ({'confirmed': ok.confirmed, 'treats_counted': ok.treats_counted,
+                  'dispenser_state': ok.dispenser_state}
+                 if getattr(ok, 'confirmed', None) is not None else {})
         if not ok:
             ref = getattr(d, 'last_refusal', None)
             if ref:
                 # treat_cap_reached {used, cap, resets_at} | treat_rate | treat_window_closed
                 return _err(ref['code'], ref['message'], used=ref['used'], cap=ref['cap'],
-                            resets_at=ref['resets_at'], treats_remaining=d.treats_remaining)
+                            resets_at=ref['resets_at'], treats_remaining=d.treats_remaining,
+                            **extra)
             if getattr(d, 'empty_or_jammed', False):
-                return _err('dispenser_empty', 'carousel empty or jammed',
-                            treats_remaining=d.treats_remaining)
+                code = ('dispenser_jammed' if extra.get('dispenser_state') == 'jammed'
+                        else 'dispenser_empty')
+                return _err(code, 'carousel empty or jammed',
+                            treats_remaining=d.treats_remaining, **extra)
             return _err('dispense_blocked', 'dispense refused (busy or hardware)',
-                        treats_remaining=d.treats_remaining)
+                        treats_remaining=d.treats_remaining, **extra)
         return {'ok': True, 'treats_remaining': d.treats_remaining,
-                'treats_today': d.treats_dispensed_today}
+                'treats_today': d.treats_dispensed_today, **extra}
 
     def _tool_look(self, args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
         """look {action, degrees}: one bounded pan/tilt step (photo -> look -> photo).

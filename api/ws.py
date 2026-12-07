@@ -1893,8 +1893,17 @@ class TreatBotWebSocketServer:
                 return {"success": False, "error": "Dispenser service not available"}
 
             if count == 1:
-                success = self.dispenser.dispense_treat(dog_id=dog_id, reason=reason)
-                return {"success": success, "count": 1, "reason": reason}
+                result = self.dispenser.dispense_treat(dog_id=dog_id, reason=reason)
+                if getattr(result, 'confirmed', None) is None:
+                    return {"success": result, "count": 1, "reason": reason}
+                # Beam truth: success is the confirmed treat; add-only keys
+                out = {"success": bool(result), "count": 1, "reason": reason,
+                       "confirmed": result.confirmed,
+                       "treats_counted": result.treats_counted,
+                       "dispenser_state": result.dispenser_state}
+                if not result.confirmed and result.dispenser_state in ('empty', 'jammed'):
+                    out["failure_reason"] = f"dispenser_{result.dispenser_state}"
+                return out
 
             # Multi-dispense blocks ~1.5s per treat — run off the WS thread.
             # Per-treat progress is published via the treat_dispensed bus event,
