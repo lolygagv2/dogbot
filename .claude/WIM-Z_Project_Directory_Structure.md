@@ -272,6 +272,7 @@
          test_robot_state_v2_contract.py   # ROBOT-STATE v2 (2026-11-19): five modes / sleep flag, session + selected dog rules, set_mode / select_dog / set_sleep command_result (success, error string), mode_change stamping, attribution A1-A6, grep proof.
          test_trick_runner_sequence.py        # run_trick: success (one treat), no_dog/wrong_pose/timeout, invalid cue, SG busy unless force, engine hold/release, mode restored even on dispenser exception.
       reward/
+         test_dispenser_beam_truth.py # Beam is the source of truth (2026-12-06): dispenser_state ok/empty/jammed/sensor_fault transitions, 1-rotation probe < 12 s, refill assumed/refilled, owner count, restart keeps state, 2 s start beam fault, SG unconfirmed = praise only, switch off = old behavior. Fake motor + beam; standalone.
          test_treat_policy_windows.py # TreatPolicy: midnight-wrap windows, m=0 blocks auto allows owner, cooldown 120/m, daily cap blocks all, max_per_hour rolling, default_multiplier, reason classes.
       audio/
          test_bark_classifier_runtime.py # Bark emotion model runs on ai_edge_litert (~25 MB) not full tensorflow (~505 MB) (2026-10-24 lag RCA). Standalone.
