@@ -1276,13 +1276,14 @@ class CoachingEngine:
 
     def _dispense_treat(self):
         """Dispense a treat"""
+        self._last_dispense_result = None
         try:
             if self.dispenser:
                 dog_id = self.current_session.dog_id if self.current_session else None
                 trick = self.current_session.trick_requested if self.current_session else 'unknown'
                 behavior = self.current_session.behavior_detected if self.current_session else 'unknown'
                 logger.debug(f"Dispensing treat: dog={dog_id}, trick={trick}, behavior={behavior}")
-                self.dispenser.dispense_treat(
+                self._last_dispense_result = self.dispenser.dispense_treat(
                     dog_id=dog_id,
                     dog_name=self.current_session.dog_name if self.current_session else None,
                     reason='coaching_reward',
@@ -1325,6 +1326,10 @@ class CoachingEngine:
             if success and self.dispenser:
                 dispense_id = getattr(self.dispenser, 'last_wimz_dispense_id', None)
                 reward_dispensed = getattr(self.dispenser, 'last_dispense_confirmed', 0)
+                # Beam truth: count confirmed (or sensor_fault-assumed) treats only
+                res = getattr(self, '_last_dispense_result', None)
+                if getattr(res, 'confirmed', None) is not None:
+                    reward_dispensed = 1 if res.confirmed else 0
             wimz_dog = self.wimz.get_or_create_dog(legacy_id=dog_id, name=s.dog_name)
             self._last_attempt_id = self.wimz.log_training_attempt(
                 self.wimz_session_id,

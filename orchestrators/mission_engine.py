@@ -977,25 +977,36 @@ class MissionEngine:
                 pass
 
         # Dispense treat
+        treats_out = 1
         if self.dispenser:
             try:
                 # reason='mission' so TreatPolicy / the relay `treat` event
                 # attribute it correctly (was counted as 'manual').
-                self.dispenser.dispense_treat(
+                result = self.dispenser.dispense_treat(
                     dog_id=getattr(session, 'dog_id', None), reason='mission',
                     wimz_session_id=getattr(self, 'wimz_session_id', None))
-                session.rewards_given += 1
+                confirmed = getattr(result, 'confirmed', None)
+                if confirmed is None:
+                    # beam truth off: unchanged
+                    session.rewards_given += 1
+                elif confirmed:
+                    session.rewards_given += 1
+                    treats_out = result.treats_counted or 1
+                else:
+                    treats_out = 0
+                    self.logger.info(f"Treat NOT dispensed (dispenser "
+                                     f"{result.dispenser_state}) - not counted as a reward")
                 self.logger.debug(f"Treat dispensed ({session.rewards_given}/{session.mission.max_rewards})")
             except Exception as e:
                 self.logger.error(f"Dispenser error: {e}")
 
-        # Log to store
+        # Log to store (treats_dispensed = beam count under beam truth)
         self.store.log_reward(
             dog_id=session.dog_id,
             behavior=session.behavior_detected or trick,
             confidence=0.8,
             success=True,
-            treats_dispensed=1,
+            treats_dispensed=treats_out,
             mission_name=session.mission.name
         )
 

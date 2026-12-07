@@ -1820,24 +1820,34 @@ class SilentGuardianMode:
         self._play_audio('good.mp3')
 
         dispense_id = None
+        treat_given = False
         if treat_ok and self.dispenser:
-            self.dispenser.dispense_treat(
+            result = self.dispenser.dispense_treat(
                 dog_id=dog_id,
                 dog_name=dog_name,
                 reason='silent_guardian_unprompted_quiet',
                 wimz_session_id=getattr(self, 'wimz_session_id', None)
             )
-            self.treats_dispensed += 1
-            self.last_treat_time = time.time()
-            self.treat_eligible = False
             dispense_id = getattr(self.dispenser, 'last_wimz_dispense_id', None)
+            if getattr(result, 'confirmed', None) is False:
+                # Beam truth: no treat came out — praise only, nothing counted
+                logger.info(f"Treat NOT dispensed (dispenser "
+                            f"{getattr(result, 'dispenser_state', 'unknown')}) - praise only")
+                reward_success, treats_out = 0, 0
+            else:
+                self.treats_dispensed += 1
+                self.last_treat_time = time.time()
+                self.treat_eligible = False
+                treat_given = bool(dispense_id)
+                reward_success = True
+                treats_out = getattr(result, 'treats_counted', 1) or 1
             try:
                 self.store.log_reward(
                     dog_id=dog_id or 'unknown',
                     behavior='quiet_unprompted',
                     confidence=1.0,
-                    success=True,
-                    treats_dispensed=1,
+                    success=reward_success,
+                    treats_dispensed=treats_out,
                     mission_name='silent_guardian'
                 )
             except Exception as e:
@@ -1848,7 +1858,7 @@ class SilentGuardianMode:
         logger.info(
             f"SG_UNPROMPTED_QUIET: {quiet_minutes:.1f} min of unprompted calm "
             f"({'during panic' if during_panic else 'listening'}) — "
-            f"{'treat dispensed' if dispense_id else 'praise only'} "
+            f"{'treat dispensed' if treat_given else 'praise only'} "
             f"({self.unprompted_quiet_rewards} this session)")
 
         # Own event type — keeps these out of intervention success stats.
@@ -1861,7 +1871,7 @@ class SilentGuardianMode:
             self.wimz.log_event(
                 self.wimz_session_id, 'sg_unprompted_quiet', {
                     'quiet_minutes': round(quiet_minutes, 1),
-                    'treat_given': bool(dispense_id),
+                    'treat_given': treat_given,
                     'dispense_id': dispense_id,
                     'during_panic': during_panic,
                     'escalation_level': self.current_escalation_level,
@@ -1874,7 +1884,7 @@ class SilentGuardianMode:
             'dog_id': dog_id,
             'dog_name': dog_name,
             'quiet_minutes': round(quiet_minutes, 1),
-            'treat_given': bool(dispense_id),
+            'treat_given': treat_given,
             'during_panic': during_panic,
             'session_id': self.session_id,
         }, 'silent_guardian')
@@ -1978,24 +1988,56 @@ class SilentGuardianMode:
 
         # Dispense treat
         if self.dispenser:
-            self.dispenser.dispense_treat(
+            result = self.dispenser.dispense_treat(
                 dog_id=self.intervention_dog_id,
                 dog_name=self.intervention_dog_name,
                 reason='silent_guardian_reward',
                 wimz_session_id=getattr(self, 'wimz_session_id', None)
             )
+            # Beam truth (DispenseResult): an unconfirmed dispense is praise
+            # only — not counted, no cap, no cooldown (2026-10-11 tb1: 8 of 8
+            # beam-failed dispenses were counted and started the cooldown).
+            # A plain bool (switch off) keeps the old path below.
+            if getattr(result, 'confirmed', None) is False:
+                dispense_id = getattr(self.dispenser, 'last_wimz_dispense_id', None)
+                logger.info(f"Treat NOT dispensed (dispenser "
+                            f"{getattr(result, 'dispenser_state', 'unknown')}) - praise only")
+                try:
+                    self.store.log_reward(
+                        dog_id=self.intervention_dog_id or 'unknown',
+                        behavior='quiet',
+                        confidence=1.0,
+                        success=0,
+                        treats_dispensed=0,
+                        mission_name='silent_guardian'
+                    )
+                except Exception as e:
+                    logger.debug(f"unconfirmed quiet log_reward failed: {e}")
+                self._record_intervention(
+                    'outcome',
+                    dog_id=self.intervention_dog_id,
+                    dog_name=self.intervention_dog_name,
+                    quiet_achieved=True,
+                    treat_given=False,
+                    music_played=(self.current_escalation_level == 4),
+                    dispense_id=dispense_id,
+                )
+                self._log_quiet_attempt(success=True, reward_dispensed=0,
+                                        dispense_id=dispense_id)
+                return
+            treats_out = getattr(result, 'treats_counted', 1) or 1
             self.treats_dispensed += 1
             self.last_treat_time = time.time()  # Start eligibility cooldown
             self.treat_eligible = False  # Immediately mark ineligible
             logger.info(f"Treat dispensed ({self.treats_dispensed} this session) - 10 min cooldown started")
 
-            # Log to database
+            # Log to database (treats_dispensed = beam count under beam truth)
             self.store.log_reward(
                 dog_id=self.intervention_dog_id or 'unknown',
                 behavior='quiet',
                 confidence=1.0,
                 success=True,
-                treats_dispensed=1,
+                treats_dispensed=treats_out,
                 mission_name='silent_guardian'
             )
 
