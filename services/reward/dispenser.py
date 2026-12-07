@@ -32,12 +32,67 @@ from config.pins import TreatBotPins
 COMMAND_REASONS = frozenset({'manual', 'cloud_command', 'agent', 'connector', 'schedule',
                              'websocket_command', 'connector_trick'})
 
+DISPENSER_STATES = ('ok', 'empty', 'jammed', 'sensor_fault')
+TREATS_LOW_AT = 8   # treats_level "low" at or below this estimate
+
+
+class DispenseResult:
+    """What dispense_treat() returns when the beam is the source of truth
+    (dispenser_beam_truth_enabled, 2026-12-06).
+
+    Truthiness is the old bool contract — True when a treat came out — so
+    every existing `if dispenser.dispense_treat(...)` caller keeps working.
+    Fields: confirmed (beam counted >= 1, or assumed), treats_counted (beam
+    count this call), assumed (sensor_fault: beam unusable, motor truth),
+    dispenser_state (after this call), attempts (motor attempts this call).
+    """
+    __slots__ = ('success', 'confirmed', 'treats_counted', 'assumed',
+                 'dispenser_state', 'attempts')
+
+    def __init__(self, success: bool, confirmed: bool, treats_counted: int,
+                 assumed: bool, dispenser_state: str, attempts: int):
+        self.success = bool(success)
+        self.confirmed = bool(confirmed)
+        self.treats_counted = int(treats_counted)
+        self.assumed = bool(assumed)
+        self.dispenser_state = dispenser_state
+        self.attempts = int(attempts)
+
+    def __bool__(self) -> bool:
+        return self.success
+
+    def __eq__(self, other):
+        if isinstance(other, bool):
+            return self.success == other
+        if isinstance(other, DispenseResult):
+            return self.to_dict() == other.to_dict() and self.success == other.success
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(self.success)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {'confirmed': self.confirmed, 'treats_counted': self.treats_counted,
+                'assumed': self.assumed, 'dispenser_state': self.dispenser_state,
+                'attempts': self.attempts}
+
+    def __repr__(self):
+        return f"DispenseResult(success={self.success}, {self.to_dict()})"
+
 
 class DispenserService:
     """
     Treat dispensing service using NEMA 17 stepper + TMC2209 driver.
     Tracks treats dispensed per dog and implements portion control.
     """
+
+    # Beam-truth state (2026-12-06). Class-level defaults so instances built
+    # without __init__ (unit tests) behave as before: beam truth off.
+    beam_truth_cfg = False
+    dispenser_state = 'ok'
+    dispenser_state_since = 0.0
+    treats_est_remaining = 0
+    last_dispense_result = None
 
     def __init__(self):
         self.bus = get_bus()
@@ -82,6 +137,10 @@ class DispenserService:
         self.beam_pin = robot_config.dispenser.beam_pin
         self.beam_timeout_s = robot_config.dispenser.beam_timeout_s
         self.beam_active_low = robot_config.dispenser.beam_active_low
+        # Beam is the source of truth (read once, here). Inactive whenever the
+        # beam itself is disabled — see beam_truth_active.
+        self.beam_truth_cfg = bool(getattr(robot_config.dispenser,
+                                           'dispenser_beam_truth_enabled', True))
         self._beam_callback = None
         self._last_beam_break_mono = 0.0  # monotonic ts of most recent beam break
         # DISPENSE-VERIFY: every break timestamped for windowed counting.
@@ -146,6 +205,9 @@ class DispenserService:
         self.treats_dispensed_session = 0
         self._empty_published = False
         self._load_treat_counter()
+        self.last_dispense_result = None
+        if self.beam_truth_cfg:
+            self._load_dispenser_state()
 
         # Thread safety
         self._dispense_lock = threading.Lock()
@@ -334,6 +396,9 @@ class DispenserService:
                 except Exception as e:
                     self.logger.error(f"Through-beam init failed (continuing unconfirmed): {e}")
                     self.beam_enabled = False
+                if self.beam_truth_active:
+                    # Motor is still (EN high above): 2.0 s idle beam check
+                    self._beam_start_check(duration_s=2.0)
 
             self.initialized = True
             self.logger.info(
@@ -503,6 +568,127 @@ class DispenserService:
         self.last_beam_check = result
         return result
 
+    # ── Beam truth: dispenser_state (2026-12-06) ──────────────────────
+
+    @property
+    def beam_truth_active(self) -> bool:
+        """Config switch on AND a beam to be truthful with."""
+        return bool(self.beam_truth_cfg and self.beam_enabled)
+
+    def _load_dispenser_state(self) -> None:
+        """dispenser_state / dispenser_state_since / treats_est_remaining from
+        the settings table (same store as treats_given). Survives restarts."""
+        try:
+            st = self.store.get_setting('dispenser_state')
+            self.dispenser_state = st if st in DISPENSER_STATES else 'ok'
+            since = self.store.get_setting('dispenser_state_since')
+            self.dispenser_state_since = float(since) if since else time.time()
+            est = self.store.get_setting('treats_est_remaining')
+            self.treats_est_remaining = (max(0, int(est)) if est is not None
+                                         else max(0, int(self.treat_capacity)))
+            if st is None:
+                self._save_dispenser_state()
+        except Exception as e:
+            self.logger.warning(f"dispenser_state load failed ({e}) — defaulting to ok")
+            self.dispenser_state = 'ok'
+            self.dispenser_state_since = time.time()
+            self.treats_est_remaining = max(0, int(self.treat_capacity))
+        self.empty_or_jammed = self.dispenser_state in ('empty', 'jammed')
+        self.logger.info(
+            f"Dispenser state loaded: {self.dispenser_state} since "
+            f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(self.dispenser_state_since))}, "
+            f"~{self.treats_est_remaining} treats estimated")
+
+    def _save_dispenser_state(self) -> None:
+        self.store.set_setting('dispenser_state', self.dispenser_state)
+        self.store.set_setting('dispenser_state_since', str(int(self.dispenser_state_since)))
+        self.store.set_setting('treats_est_remaining', str(int(self.treats_est_remaining)))
+
+    def _set_est_remaining(self, value: int) -> None:
+        self.treats_est_remaining = max(0, int(value))
+        self.store.set_setting('treats_est_remaining', str(self.treats_est_remaining))
+
+    def _set_dispenser_state(self, new_state: str) -> bool:
+        """Persist a state change and push a status update. Returns True when
+        the state actually changed."""
+        if new_state == self.dispenser_state:
+            return False
+        old = self.dispenser_state
+        self.dispenser_state = new_state
+        self.dispenser_state_since = time.time()
+        self.empty_or_jammed = new_state in ('empty', 'jammed')
+        self._save_dispenser_state()
+        self.logger.info(f"DISPENSER STATE: {old} -> {new_state}")
+        self._notify_status_change()
+        return True
+
+    def _notify_status_change(self) -> None:
+        """Send a status update now (relay outbox `status` row) — off-thread so
+        a dispense never waits on the event service."""
+        def _push():
+            try:
+                from services.cloud.behavior_events import get_behavior_event_service
+                get_behavior_event_service().emit_status_now()
+            except Exception as e:
+                self.logger.debug(f"status push on dispenser_state change failed: {e}")
+        threading.Thread(target=_push, daemon=True, name="DispenserStatusPush").start()
+
+    def treats_level(self) -> str:
+        if self.dispenser_state in ('empty', 'jammed'):
+            return 'empty'
+        if self.treats_est_remaining <= TREATS_LOW_AT:
+            return 'low'
+        return 'ok'
+
+    def dispenser_status_fields(self) -> Dict[str, Any]:
+        """The three status keys (relay status + local API). Empty when beam
+        truth is off, so the payloads are exactly as before."""
+        if not self.beam_truth_active:
+            return {}
+        return {'dispenser_state': self.dispenser_state,
+                'treats_level': self.treats_level(),
+                'dispenser_state_since': int(self.dispenser_state_since)}
+
+    def _beam_start_check(self, duration_s: float = 2.0) -> None:
+        """Service start, motor still: a beam reading "treat passing" for the
+        whole window is a sensor fault (blocked / misaligned / dead receiver).
+        A passing check clears a saved sensor_fault."""
+        deadline = time.monotonic() + duration_s
+        samples, blocked = 0, True
+        while True:
+            b = self.beam_is_broken()
+            samples += 1
+            if b is not True:
+                blocked = False
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        if blocked and samples > 0:
+            self.logger.error("DISPENSER BEAM FAULT: beam reads blocked at idle")
+            self._set_dispenser_state('sensor_fault')
+        elif self.dispenser_state == 'sensor_fault':
+            self.logger.info("DISPENSER BEAM OK at start — clearing sensor_fault")
+            self._set_dispenser_state('ok')
+
+    def _apply_treats_seen(self, counted: int, start_state: str) -> None:
+        """T-A / T-B: the beam saw `counted` >= 1 treats. treats_given is
+        credited by the caller (once per treat)."""
+        if counted < 1 or start_state == 'sensor_fault':
+            return
+        if start_state in ('empty', 'jammed'):
+            minutes = (time.time() - self.dispenser_state_since) / 60.0
+            self._set_est_remaining(self.treat_capacity - counted)
+            self.logger.info(
+                f"DISPENSER REFILLED: treat seen after {start_state} ({minutes:.0f} min)")
+            self._set_dispenser_state('ok')
+            return
+        est = self.treats_est_remaining - counted
+        if est < 0:
+            est = self.treat_capacity - counted
+            self.logger.info("DISPENSER REFILL ASSUMED: estimate was 0 and a treat was seen")
+        self._set_est_remaining(est)
+
     def get_beam_status(self) -> Dict[str, Any]:
         """Live beam view for GET /treat/beam/status (no motor movement)."""
         chk = self.check_beam(samples=5)
@@ -582,6 +768,8 @@ class DispenserService:
                 self.last_dispense_mono = time.monotonic()
                 for _ in range(counted):
                     self._increment_treat_counter()
+                if self.beam_truth_active:
+                    self._apply_treats_seen(counted, self.dispenser_state)
                 self.empty_or_jammed = False
                 self.beam_suspect = False
                 self._beam_history.clear()
@@ -689,7 +877,8 @@ class DispenserService:
                 for name, bit in cls.DRV_STATUS_BITS.items()}
 
     def _check_tmc_diagnostics(self, context: str,
-                               beam_confirmed: bool = False) -> None:
+                               beam_confirmed: bool = False,
+                               log_event: bool = True) -> list:
         """StallGuard/driver flags — DIAGNOSTIC ONLY, never gates success.
 
         StallGuard is proven unreliable at our ~1.9-3 RPM dispense speed
@@ -699,33 +888,41 @@ class DispenserService:
         unless the beam already confirmed a treat (beam_confirmed): the flag
         raises spuriously on ordinary rotations, and wiggling a loaded
         carousel after a confirmed dispense shakes out extra treats.
+
+        Returns the raised flag names ([] when none / unreadable) — the beam
+        truth state machine reads a non-empty list as "motor stall flagged"
+        (T-C -> jammed). log_event=False suppresses the error event (probe
+        rotations while empty/jammed write none).
         """
         if not self.uart:
-            return
+            return []
         try:
             drv_status = self._tmc_read(0x6F)
             if drv_status is None:
-                return
+                return []
             flags = self._decode_drv_status(drv_status)
             raised = [k for k in self.DRV_STATUS_FAULTS if flags[k]]
             if not raised:
-                return
+                return []
             self.logger.warning(f"TMC2209 driver fault after {context}: {raised}")
-            try:
-                wimz = get_wimz_store()
-                wimz.log_event(
-                    None, 'error',
-                    {'code': 'dispenser_stall',   # event code kept for downstream consumers
-                     'detail': f"DRV_STATUS flags {raised} after {context}"},
-                    label_source='auto_rule')
-            except Exception:
-                pass
+            if log_event:
+                try:
+                    wimz = get_wimz_store()
+                    wimz.log_event(
+                        None, 'error',
+                        {'code': 'dispenser_stall',   # event code kept for downstream consumers
+                         'detail': f"DRV_STATUS flags {raised} after {context}"},
+                        label_source='auto_rule')
+                except Exception:
+                    pass
             # No anti-jam wiggle here. Shorts and overtemp are not jams, and
             # there is no stall signal to act on: StallGuard is disabled
             # fleet-wide (sgthrs=0). Real jams are caught by the beam-verified
             # retry ladder in dispense_treat().
+            return raised
         except Exception as e:
             self.logger.debug(f"TMC diagnostic read failed: {e}")
+            return []
 
     def _rotate_carousel(self) -> bool:
         """
@@ -781,7 +978,7 @@ class DispenserService:
                        behavior: str = "", confidence: float = 0.0,
                        wimz_session_id: Optional[str] = None,
                        dog_name: Optional[str] = None,
-                       command_id: Optional[str] = None) -> bool:
+                       command_id: Optional[str] = None):
         """
         Dispense a single treat.
 
@@ -794,8 +991,29 @@ class DispenserService:
                 boundary resolve the app's canonical dog_id for history.
 
         Returns:
-            bool: True if treat was dispensed successfully
+            bool when dispenser_beam_truth_enabled is off (unchanged: True if
+            treat was dispensed successfully). With beam truth on, a
+            DispenseResult — truthy exactly when a treat came out — carrying
+            confirmed / treats_counted / assumed / dispenser_state / attempts.
         """
+        ctx = {'bt': self.beam_truth_active, 'counted': 0, 'attempts': 0,
+               'assumed': False, 'confirmed': False}
+        ok = self._dispense_treat_impl(dog_id, reason, behavior, confidence,
+                                       wimz_session_id, dog_name, command_id, ctx)
+        if not ctx['bt']:
+            return ok
+        res = DispenseResult(success=bool(ok), confirmed=ctx['confirmed'],
+                             treats_counted=ctx['counted'], assumed=ctx['assumed'],
+                             dispenser_state=self.dispenser_state,
+                             attempts=ctx['attempts'])
+        self.last_dispense_result = res
+        return res
+
+    def _dispense_treat_impl(self, dog_id, reason, behavior, confidence,
+                             wimz_session_id, dog_name, command_id,
+                             ctx: Dict[str, Any]) -> bool:
+        """dispense_treat() body. Returns the legacy bool; fills ctx with the
+        beam-truth details (ctx['bt'] says whether beam truth applies)."""
         acquired = self._dispense_lock.acquire(timeout=self.DISPENSE_TIMEOUT + 2)
         if not acquired:
             self.logger.error("Dispense lock timeout — previous operation stuck, forcing motor disable")
@@ -810,6 +1028,11 @@ class DispenserService:
                 if not self.initialize():
                     self.logger.error("Dispenser auto-initialization failed")
                     return False
+            # Beam truth needs a beam (init can disable it)
+            bt = ctx['bt'] = bool(ctx['bt'] and self.beam_enabled)
+            start_state = self.dispenser_state if bt else 'ok'
+            # empty/jammed: ONE probe rotation, no anti-jam, no re-dispense
+            probe = start_state in ('empty', 'jammed')
 
             # Check daily limit (relay treat_schedule.daily_cap; 0 = block all)
             if self.treats_dispensed_today >= self.daily_limit:
@@ -864,12 +1087,23 @@ class DispenserService:
                         self.logger.warning(
                             "Beam reads BROKEN at rest — treat lodged or sensor "
                             "misaligned; single rotation on motor truth (no retry ladder)")
-                    elif self.beam_suspect:
+                    elif self.beam_suspect and not bt:
+                        # (Beam truth replaces the suspect gate: a carousel
+                        # that keeps missing goes "empty" and gets 1-rotation
+                        # probes instead.)
                         beam_trusted = False
                         self.logger.warning(
                             "Beam suspect (recent misses) — single rotation on motor "
                             "truth (no retry ladder); run /treat/beam/calibrate")
-                max_attempts = 3 if beam_trusted else 1
+                # sensor_fault (start check) or a beam blocked right now: the
+                # beam cannot answer, so motor truth with the treat "assumed".
+                assume = bt and (start_state == 'sensor_fault' or not beam_trusted)
+                if assume:
+                    beam_trusted = False
+                    probe = False
+                max_attempts = 3 if (beam_trusted or assume) else 1
+                if probe:
+                    max_attempts = 1
 
                 # DISPENSE-VERIFY ladder: rotate and count treats through the
                 # beam (cap 2 — stacked pairs are real, more is a stale treat
@@ -879,6 +1113,8 @@ class DispenserService:
                     attempt_mono = time.monotonic()
                     success = self._rotate_carousel()
                     if not success:
+                        if assume and attempt < max_attempts:
+                            continue  # sensor_fault: stop at the first motor OK
                         break  # motor-level failure — not a jam, stop the ladder
                     counted, latency, overage = self._count_beam_window(
                         attempt_mono, self.DISPENSE_CAP)
@@ -898,12 +1134,14 @@ class DispenserService:
                             f"crossed beam — auto re-dispensing")
 
                 cancelled = self._cancel_dispense
-                if beam_trusted and success and not cancelled:
+                if beam_trusted and success and not cancelled and not bt:
                     # Miss tracker: did the FIRST rotation confirm?
                     self._record_beam_outcome(attempts == 1 and counted >= 1)
 
                 # Rung 4: three empty rotations -> full anti-jam, still counting
-                if (beam_trusted and success and counted == 0 and not cancelled):
+                # (never on a probe while empty/jammed)
+                if (beam_trusted and success and counted == 0 and not cancelled
+                        and not probe):
                     self.logger.warning(
                         "3 dispenses, zero treats counted — running anti-jam procedure")
                     attempts = 4
@@ -915,9 +1153,11 @@ class DispenserService:
                         confirm_latency_ms = latency + int((aj_mono - fire_mono) * 1000)
 
                 # StallGuard/driver flags — diagnostic only, never gates success
-                self._check_tmc_diagnostics(
+                # (beam truth: a flag on a zero-treat call means "jammed")
+                stall_flags = self._check_tmc_diagnostics(
                     'dispense rotation',
-                    beam_confirmed=self.beam_enabled and counted >= 1)
+                    beam_confirmed=self.beam_enabled and counted >= 1,
+                    log_event=not (bt and probe)) or []
 
                 confirmed = 1 if counted >= 1 else 0
                 # Without a (trusted) beam, motor completion is the only truth.
@@ -929,6 +1169,11 @@ class DispenserService:
                 else:
                     credit = counted if counted >= 1 else (1 if success else 0)
                     self.last_dispense_confirmed = confirmed
+                ctx['attempts'] = max(attempts, 1)
+                if bt:
+                    ctx['counted'] = credit if assume else counted
+                    ctx['assumed'] = bool(assume and success)
+                    ctx['confirmed'] = bool(credit >= 1 and success)
 
                 # Spec dispense_log row (+ paired treat_dispensed event)
                 try:
@@ -953,6 +1198,42 @@ class DispenserService:
                     # (2026-10-20 journal: every Xbox tap did it).
                     self.logger.info("Dispense cancelled with no treat counted — "
                                      "not flagging empty/jammed")
+                    return False
+
+                if bt and beam_trusted and success and credit == 0:
+                    if probe:
+                        # Already empty/jammed: stay there, quietly. The ERROR
+                        # line and error event went out on the state change.
+                        self.logger.info(
+                            f"DISPENSER PROBE: no treat (state {start_state})")
+                        return False
+                    # T-C (stall flagged) / T-D (no stall), from "ok"
+                    new_state = 'jammed' if stall_flags else 'empty'
+                    if new_state == 'empty':
+                        self._set_est_remaining(0)
+                    self._set_dispenser_state(new_state)
+                    self.logger.error(
+                        "DISPENSER EMPTY/JAMMED: full retry ladder yielded no "
+                        f"treats — carousel empty or needs repair (state {new_state}; "
+                        "clears on the next treat the beam sees, or an owner treat count)")
+                    if new_state == 'empty':
+                        # (jammed: the dispenser_stall event was already
+                        # written by _check_tmc_diagnostics above)
+                        try:
+                            get_wimz_store().log_event(
+                                None, 'error',
+                                {'code': 'dispenser_empty', 'attempts': attempts})
+                        except Exception:
+                            pass
+                    publish_reward_event('dispenser_empty', {
+                        'dog_id': dog_id,
+                        'dog_name': dog_name,
+                        'reason': reason,
+                        'attempts': attempts,
+                        'treats_loaded': self.treats_loaded,
+                        'dispenser_state': new_state,
+                        'timestamp': now
+                    }, 'dispenser_service')
                     return False
 
                 if beam_trusted and success and credit == 0:
@@ -985,6 +1266,9 @@ class DispenserService:
                     self.last_dispense_mono = time.monotonic()
                     for _ in range(credit):
                         self._increment_treat_counter()
+                    if bt and not assume:
+                        # T-A / T-B on the beam count (state change pushes status)
+                        self._apply_treats_seen(counted, start_state)
                     # A physically-confirmed dispense proves we're not empty
                     if confirmed:
                         self.empty_or_jammed = False
@@ -1091,6 +1375,8 @@ class DispenserService:
                     self.treats_dispensed_today += counted
                     for _ in range(counted):
                         self._increment_treat_counter()
+                    if self.beam_truth_active:
+                        self._apply_treats_seen(counted, self.dispenser_state)
             return result
         finally:
             self._dispense_lock.release()
@@ -1411,6 +1697,11 @@ class DispenserService:
         # Refill/counter update = human intervention — clear the sticky
         # empty-or-jammed state (DISPENSE-VERIFY reset rule)
         self.empty_or_jammed = False
+        if self.beam_truth_active:
+            # Owner says how many are in there: trust it until the beam disagrees
+            self._set_est_remaining(count)
+            if self.dispenser_state in ('empty', 'jammed'):
+                self._set_dispenser_state('ok')
         self.logger.info(
             f"TREAT_COUNTER: loaded {self.treat_capacity}, given reset to 0")
         publish_reward_event('treats_loaded', {
@@ -1473,6 +1764,8 @@ class DispenserService:
                 if time.time() - last_time < 20.0
             }
         }
+        # Beam truth: dispenser_state / treats_level / dispenser_state_since
+        status.update(self.dispenser_status_fields())
 
         # Read TMC2209 diagnostics if UART available
         if self.uart:

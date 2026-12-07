@@ -43,6 +43,10 @@ dispenser:
   beam_pin: 7               # Through-beam receiver output (config/pins.py TREAT_BEAM)
   beam_active_low: true     # beam intact = HIGH, break = LOW (dark-on sensor)
   beam_timeout_s: 4.0
+  # Beam is the source of truth for treats (2026-12-06). false = old behavior
+  # (sticky DISPENSER EMPTY/JAMMED, callers count unconfirmed treats). Read once
+  # at service start.
+  dispenser_beam_truth_enabled: true
 
 # Servo settings (servo_controller.py) — pan/tilt only, winch servo removed
 servo:

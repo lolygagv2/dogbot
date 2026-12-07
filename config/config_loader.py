@@ -180,6 +180,13 @@ class DispenserConfig:
         return self._config.get('beam_enabled', False)
 
     @property
+    def dispenser_beam_truth_enabled(self) -> bool:
+        """Beam is the source of truth (2026-12-06): dispenser_state machine,
+        unconfirmed dispenses not counted by callers, one-attempt probes while
+        empty/jammed. False = pre-2026-12-06 behavior exactly."""
+        return bool(self._config.get('dispenser_beam_truth_enabled', True))
+
+    @property
     def beam_pin(self) -> int:
         return self._config.get('beam_pin', 26)
 
