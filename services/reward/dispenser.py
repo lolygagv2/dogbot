@@ -627,8 +627,12 @@ class DispenserService:
         a dispense never waits on the event service."""
         def _push():
             try:
-                from services.cloud.behavior_events import get_behavior_event_service
-                get_behavior_event_service().emit_status_now()
+                # Only once main has created the service (a state set during
+                # dispenser start-up must not construct it from this thread;
+                # its first periodic status carries the state anyway).
+                import services.cloud.behavior_events as be
+                if be._instance is not None:
+                    be._instance.emit_status_now()
             except Exception as e:
                 self.logger.debug(f"status push on dispenser_state change failed: {e}")
         threading.Thread(target=_push, daemon=True, name="DispenserStatusPush").start()
