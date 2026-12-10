@@ -64,9 +64,11 @@ class CameraManager:
     def _initialize_camera(self):
         """Initialize camera (Picamera2 or OpenCV fallback)"""
         try:
-            if PICAMERA_AVAILABLE:
-                self.logger.info("Initializing Picamera2...")
-                self.camera = Picamera2()
+            from core.vision.usb_camera import usb_camera_selected, usb_camera_from_config
+            use_usb = usb_camera_selected()
+            if use_usb or PICAMERA_AVAILABLE:
+                self.logger.info("Initializing USB camera..." if use_usb else "Initializing Picamera2...")
+                self.camera = usb_camera_from_config() if use_usb else Picamera2()
                 config = self.camera.create_preview_configuration(
                     main={"size": (640, 480), "format": "RGB888"}
                 )

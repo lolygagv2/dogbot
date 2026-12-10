@@ -20,15 +20,28 @@ logger = logging.getLogger(__name__)
 
 CAMERA_IMX500 = "imx500"
 CAMERA_IMX708 = "imx708"
+CAMERA_USB = "usb"          # camera.source: usb (treatbot2 OBSBOT Tiny SE, ~78 deg like the IMX500)
 CAMERA_UNKNOWN = "unknown"
+USB_CAMERA_MODEL = "obsbot_tiny_se"
+
+
+def _usb_selected() -> bool:
+    try:
+        from core.vision.usb_camera import usb_camera_selected
+        return usb_camera_selected()
+    except Exception:
+        return False
 
 
 def detect_camera_type() -> str:
     """Return detected camera sensor type or CAMERA_UNKNOWN.
 
     Reads sensor model from Picamera2.global_camera_info() and matches
-    against known sensor strings.
+    against known sensor strings. CAMERA_USB when the profile says
+    camera.source: usb (Picamera2 is not touched).
     """
+    if _usb_selected():
+        return CAMERA_USB
     try:
         from picamera2 import Picamera2
     except ImportError:
@@ -63,6 +76,8 @@ def detect_camera_model() -> str:
     live Picamera2 instance's camera_properties['Model'] where one exists;
     this helper is for callers that have no camera object.
     """
+    if _usb_selected():
+        return USB_CAMERA_MODEL
     try:
         from picamera2 import Picamera2
         cams = Picamera2.global_camera_info()
@@ -127,6 +142,8 @@ def behavior_model_for_camera(camera_type: Optional[str] = None) -> str:
     candidates = {
         CAMERA_IMX500: ["behavior_imx500.ts", "behavior_shared.ts", "behavior_14.ts"],
         CAMERA_IMX708: ["behavior_imx708.ts", "behavior_shared.ts", "behavior_14.ts"],
+        # OBSBOT Tiny SE: 78 deg view matches the IMX500 (~78), not the IMX708 Wide (120)
+        CAMERA_USB: ["behavior_imx500.ts", "behavior_shared.ts", "behavior_14.ts"],
         CAMERA_UNKNOWN: ["behavior_shared.ts", "behavior_14.ts"],
     }[camera_type]
 

@@ -130,6 +130,15 @@ class CameraModeController:
     
     def _init_camera(self):
         """Initialize Picamera2 instance"""
+        from core.vision.usb_camera import usb_camera_selected, usb_camera_from_config
+        if usb_camera_selected():
+            try:
+                self.camera = usb_camera_from_config()
+                logger.info("USB camera initialized successfully")
+            except Exception as e:
+                logger.error(f"Failed to initialize USB camera: {e}")
+                self.camera = None
+            return
         if not PICAMERA2_AVAILABLE:
             logger.error("Picamera2 not available")
             return

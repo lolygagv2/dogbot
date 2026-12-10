@@ -16,7 +16,7 @@ Entry order (sleep):
                  (ROBOT-STATE v2: sleep is not a mode; asleep is its own flag)
     2 motors     drive stopped; dispenser stepper driver disabled (EN high)
     3 gimbal     tracking loop stopped, pan/tilt PWM released
-    4 camera     WebRTC sessions closed, capture loop stopped, Picamera2 closed
+    4 camera     WebRTC sessions closed, capture loop stopped, Picamera2 / UsbCamera closed
     5 hailo      network group + VDevice released (driver drops the chip to D3)
     6 audio_in   bark detection + WebRTC mic capture stopped
     7 amp        playback stopped, speaker mixer muted, ultrasonic amp relay off
@@ -323,6 +323,9 @@ class SleepManager:
         self._saved['gimbal_running'] = bool(getattr(pt, 'running', False))
         pt.stop_tracking()
         servo = getattr(pt, 'servo', None)
+        if getattr(servo, 'kind', None) in ('obsbot', 'none'):
+            # USB camera gimbal: no PWM to release; the PCA9685 is not touched.
+            return {'released': False, 'detail': f'{servo.kind} gimbal has no servo PWM'}
         if servo is None or not getattr(servo, 'pca', None):
             return {'released': False, 'detail': 'servo controller not initialised'}
         # Pan/tilt only. The third PCA9685 channel is the ultrasonic amp relay

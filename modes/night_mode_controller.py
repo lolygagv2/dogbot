@@ -53,6 +53,15 @@ STARTUP_GRACE_SEC = 120
 HEARTBEAT_INTERVAL_SEC = 60       # State push to app even with no transition
 AE_SETTLE_SEC = 3.0               # Wait for AE to settle on IR-lit scene before locking
 
+def _usb_camera() -> bool:
+    """camera.source: usb -> treat the camera as 'standard' and skip IR camera controls."""
+    try:
+        from core.vision.usb_camera import usb_camera_selected
+        return usb_camera_selected()
+    except Exception:
+        return False
+
+
 STATE_FILE = Path('/home/morgan/dogbot/state/night_mode.json')
 LOG_FILE = Path('/home/morgan/dogbot/logs/night_mode.log')
 
@@ -353,6 +362,10 @@ class NightModeController:
         if det is None or not det.camera_initialized or det.camera is None:
             logger.warning("NightMode: camera not available, skipping night profile apply")
             return {}
+        if _usb_camera():
+            # USB camera is a standard (IR-cut) camera with its own AE: no IR controls.
+            logger.info("NightMode: USB camera - IR night profile skipped")
+            return {}
 
         cam = det.camera
         # Phase 1: AE on, NoIR-appropriate WB locked, saturation 0
@@ -394,6 +407,9 @@ class NightModeController:
         det = self._get_detector()
         if det is None or not det.camera_initialized or det.camera is None:
             logger.warning("NightMode: camera not available, skipping day profile apply")
+            return {}
+        if _usb_camera():
+            logger.info("NightMode: USB camera - day profile reset skipped")
             return {}
 
         # Explicitly undo every control the night profile locked. The yaml

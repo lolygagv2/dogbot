@@ -269,9 +269,11 @@ def get_camera():
     """Get or initialize camera instance"""
     global _camera
     with _camera_lock:
-        if _camera is None and CAMERA_AVAILABLE:
+        from core.vision.usb_camera import usb_camera_selected, usb_camera_from_config
+        use_usb = usb_camera_selected()
+        if _camera is None and (CAMERA_AVAILABLE or use_usb):
             try:
-                _camera = Picamera2()
+                _camera = usb_camera_from_config() if use_usb else Picamera2()
                 _camera.configure(_camera.create_preview_configuration(main={"size": (640, 480)}))
                 _camera.start()
                 logger.info("Camera initialized for streaming")

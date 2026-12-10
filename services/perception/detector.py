@@ -240,6 +240,9 @@ class DetectorService:
     def _initialize_camera(self) -> bool:
         """Initialize camera for frame capture"""
         try:
+            from core.vision.usb_camera import usb_camera_selected
+            if usb_camera_selected():
+                return self._initialize_usb_camera()
             if PICAMERA_AVAILABLE:
                 self.logger.info("Initializing Picamera2 for detection...")
 
@@ -328,6 +331,45 @@ class DetectorService:
             self._camera_error_reason = str(e)
             return False
 
+    def _initialize_usb_camera(self) -> bool:
+        """camera.source: usb — UsbCamera (core/vision/usb_camera.py) in place of
+        Picamera2. Same dual-stream layout (main = mode resolution, lores =
+        AI_RESOLUTION) so capture_arrays(["lores", "main"]) is unchanged. No
+        global_camera_info() check, no `pkill libcamera`, and no saved
+        calibration: the USB camera keeps its own auto exposure / white balance."""
+        from core.vision.usb_camera import usb_camera_from_config
+        try:
+            self.logger.info("Initializing USB camera for detection...")
+            self.camera = usb_camera_from_config()
+            current_mode = self.state.get_mode()
+            target_resolution = MODE_RESOLUTIONS.get(current_mode, DEFAULT_RESOLUTION)
+            self._current_resolution = target_resolution
+            self.logger.info(f"Camera resolution for {current_mode.value}: {target_resolution}")
+            self.camera.configure(self.camera.create_video_configuration(
+                main={"size": target_resolution, "format": "RGB888"},
+                lores={"size": AI_RESOLUTION, "format": "RGB888"}
+            ))
+            self._dual_stream = True
+            self.camera.start()
+            time.sleep(0.5)
+            self.camera_model = self._camera_model()
+            test_frame = self.camera.capture_array()
+            self.logger.info(f"Camera test capture successful: {test_frame.shape}")
+            self.camera_initialized = True
+            self.logger.info(f"USB camera initialized for detection ({self.camera_model})")
+            return True
+        except Exception as e:
+            self.logger.error(f"USB camera initialization error: {e}")
+            self._camera_error_reason = str(e)
+            if self.camera is not None:
+                try:
+                    self.camera.close()
+                except Exception:
+                    pass
+                self.camera = None
+            self.camera_initialized = False
+            return False
+
     def _camera_model(self) -> str:
         """Sensor Model string of the camera actually fitted (read live, never from yaml)."""
         try:
@@ -349,6 +391,9 @@ class DetectorService:
         block of the robot profile yaml is applied (legacy flat keys as fallback).
         """
         try:
+            if get_config().camera.source == 'usb':
+                self.logger.info("USB camera: saved CSI calibration not applied (camera keeps its own AE/AWB)")
+                return
             from services.perception.camera_detect import camera_variant, select_day_profile
             config = get_config()
             cam_cfg = getattr(config.camera, '_config', {}) or {}
@@ -417,7 +462,7 @@ class DetectorService:
 
             # Apply rotation from robot config (0, 90, 180, 270 degrees clockwise)
             config = get_config()
-            rotation = config.camera.rotation
+            rotation = config.camera.effective_rotation   # usb_rotation when source is usb
             rotate_code = {
                 90: cv2.ROTATE_90_CLOCKWISE,
                 180: cv2.ROTATE_180,
@@ -1338,7 +1383,14 @@ class DetectorService:
         """Get camera-specific status for diagnostics"""
         # Check for available cameras
         available_cameras = []
-        if PICAMERA_AVAILABLE:
+        from core.vision.usb_camera import usb_camera_selected
+        if usb_camera_selected():
+            from core.vision.usb_camera import find_usb_device
+            from config.config_loader import get_config
+            dev = find_usb_device(get_config().camera.usb_match)
+            if dev:
+                available_cameras = [{'Model': 'obsbot_tiny_se', 'Id': dev}]
+        elif PICAMERA_AVAILABLE:
             try:
                 available_cameras = Picamera2.global_camera_info()
             except Exception as e:
