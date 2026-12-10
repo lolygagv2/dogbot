@@ -111,7 +111,7 @@ def test_obsbot_mapping_and_clamp(monkeypatch):
     n = len(writes)
     g.set_pan_tilt(144.2, 90.1)                                    # same rounded value: no USB write
     assert len(writes) == n
-    assert og.settle_time(90) == pytest.approx(0.3 + 0.012 * 90)
+    assert og.settle_time(90) == pytest.approx(0.3 + 0.018 * 90)
 
 
 def test_usb_lores_is_a_plain_stretch_of_main(monkeypatch):

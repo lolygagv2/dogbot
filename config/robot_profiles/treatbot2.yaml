@@ -31,7 +31,7 @@ camera:
   usb_rotation: 0
   gimbal: obsbot
   obsbot_pan_sign: 1
-  obsbot_tilt_sign: 1
+  obsbot_tilt_sign: -1
 controller:
   max_rpm: 100
   max_speed: 80

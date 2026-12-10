@@ -41,9 +41,10 @@ CID_ZOOM_ABSOLUTE = 0x009a090d
 V4L2_CTRL_CLASS_CAMERA = 0x009a0000
 VIDIOC_S_EXT_CTRLS = 0xC0205648         # _IOWR('V', 72, struct v4l2_ext_controls), 64-bit
 
-# Settle time before a move reports done: SETTLE_BASE_S + SETTLE_PER_DEG_S * degrees.
+# Settle time before a move reports done: SETTLE_BASE_S + SETTLE_PER_DEG_S * degrees
+# (about 1.9 s for 90 degrees).
 SETTLE_BASE_S = 0.3
-SETTLE_PER_DEG_S = 0.012
+SETTLE_PER_DEG_S = 0.018      # measured 2026-12-10 on tb2: 90 deg settled in 1.64 / 1.84 / 1.97 s (brief model 0.012 gave 1.38 s)
 
 
 def settle_time(degrees: float) -> float:
