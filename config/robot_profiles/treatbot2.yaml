@@ -19,6 +19,19 @@ camera:
   tilt_center: 90
   tilt_max: 250
   tilt_min: 45
+  # 2026-12-10 MP&D rebuild: CSI camera + PCA9685 gimbal replaced by an OBSBOT
+  # Tiny SE (USB UVC webcam with its own 2-axis pan/tilt). `rotation` above is
+  # the CSI value and is ignored while source is usb (usb_rotation is used).
+  source: usb
+  usb_match: OBSBOT
+  usb_width: 1280
+  usb_height: 720
+  usb_fps: 30
+  usb_fourcc: MJPG
+  usb_rotation: 0
+  gimbal: obsbot
+  obsbot_pan_sign: 1
+  obsbot_tilt_sign: 1
 controller:
   max_rpm: 100
   max_speed: 80

@@ -149,6 +149,59 @@ class CameraConfig:
         """Camera rotation in degrees (0, 90, 180, 270). Default 90 for backward compat."""
         return self._config.get('rotation', 90)
 
+    # --- Camera source / gimbal (2026-12-10, treatbot2 OBSBOT rebuild) ---
+    # Every default below is the behaviour before these keys existed, so a
+    # profile without them runs the CSI camera + PCA9685 servos exactly as before.
+
+    @property
+    def source(self) -> str:
+        """'csi' = Picamera2 (default), 'usb' = core.vision.usb_camera.UsbCamera."""
+        return str(self._config.get('source', 'csi') or 'csi').lower()
+
+    @property
+    def usb_match(self) -> str:
+        """Substring matched against /dev/v4l/by-id/ names."""
+        return str(self._config.get('usb_match', '') or '')
+
+    @property
+    def usb_width(self) -> int:
+        return int(self._config.get('usb_width', 1280))
+
+    @property
+    def usb_height(self) -> int:
+        return int(self._config.get('usb_height', 720))
+
+    @property
+    def usb_fps(self) -> int:
+        return int(self._config.get('usb_fps', 30))
+
+    @property
+    def usb_fourcc(self) -> str:
+        return str(self._config.get('usb_fourcc', 'MJPG') or 'MJPG')
+
+    @property
+    def usb_rotation(self) -> int:
+        """Degrees clockwise, used in place of `rotation` when source is usb."""
+        return int(self._config.get('usb_rotation', 0))
+
+    @property
+    def gimbal(self) -> str:
+        """'servo' = PCA9685 (default), 'obsbot' = UVC pan/tilt, 'none' = no motion."""
+        return str(self._config.get('gimbal', 'servo') or 'servo').lower()
+
+    @property
+    def obsbot_pan_sign(self) -> int:
+        return -1 if int(self._config.get('obsbot_pan_sign', 1)) < 0 else 1
+
+    @property
+    def obsbot_tilt_sign(self) -> int:
+        return -1 if int(self._config.get('obsbot_tilt_sign', 1)) < 0 else 1
+
+    @property
+    def effective_rotation(self) -> int:
+        """Rotation to apply to captured frames for the camera actually in use."""
+        return self.usb_rotation if self.source == 'usb' else self.rotation
+
     def __getattr__(self, name: str):
         """Allow access to any calibration setting (awb_mode, brightness, etc.)"""
         if name.startswith('_'):
