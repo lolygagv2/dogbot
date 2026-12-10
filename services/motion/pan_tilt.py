@@ -12,6 +12,7 @@ from typing import Dict, Any, Optional, Tuple
 from core.bus import get_bus, publish_motion_event
 from core.state import get_state, SystemMode
 from core.hardware.servo_controller import get_servo_controller
+from core.hardware.obsbot_gimbal import build_gimbal
 from config.config_loader import get_config
 
 
@@ -140,11 +141,15 @@ class PanTiltService:
     def initialize(self) -> bool:
         """Initialize servo controller"""
         try:
-            self.servo = get_servo_controller()
+            # camera.gimbal: servo (PCA9685, default) | obsbot (UVC pan/tilt) | none
+            gimbal = build_gimbal(get_config(), self.center_pan, self.center_tilt)
+            if gimbal is not None:
+                self._force_amp_channel_off()
+            self.servo = gimbal if gimbal is not None else get_servo_controller()
 
             if self.servo.is_initialized():
                 self.servo_initialized = True
-                self.logger.info("Pan/tilt servos initialized")
+                self.logger.info(f"Pan/tilt initialized ({getattr(self.servo, 'kind', 'servo')} gimbal)")
 
                 # Center camera on startup
                 self.center_camera(reason="startup")
@@ -158,6 +163,33 @@ class PanTiltService:
         except Exception as e:
             self.logger.error(f"Pan/tilt initialization error: {e}")
             return False
+
+    def _force_amp_channel_off(self) -> None:
+        """Without the ServoController (whose init forces every PCA9685 channel
+        off) the ultrasonic amp relay on channel 2 must still start off. Only
+        channel 2's registers are written; the gimbal channels are not touched."""
+        try:
+            import ultrasonic
+            ultrasonic._set_amp_raw(False)
+        except Exception as e:
+            self.logger.warning(f"Could not force ultrasonic amp channel off: {e}")
+
+    def _write_pan_tilt(self, pan: float, tilt: float, smooth: bool = False) -> Tuple[bool, bool]:
+        """Lowest layer: one write for both axes where the gimbal supports it."""
+        if hasattr(self.servo, 'set_pan_tilt'):
+            ok = bool(self.servo.set_pan_tilt(pan, tilt))
+            return ok, ok
+        if smooth:      # servo path: exactly the calls made before this helper existed
+            return (self.servo.set_camera_pan(pan, smooth=True),
+                    self.servo.set_camera_pitch(tilt, smooth=True))
+        return self.servo.set_camera_pan(pan), self.servo.set_camera_pitch(tilt)
+
+    def _wait_settled(self) -> None:
+        """Before a command reports done: wait for a self-aiming camera to arrive
+        (servo gimbal: nothing to wait for)."""
+        wait = getattr(self.servo, 'wait_settled', None)
+        if wait is not None:
+            wait()
 
     def start_tracking(self) -> bool:
         """Start tracking control loop"""
@@ -558,8 +590,7 @@ class PanTiltService:
         min_delta = 0.2 if force else 1.0
         if abs(pan - self.current_pan) > min_delta or abs(tilt - self.current_tilt) > min_delta:
             try:
-                self.servo.set_camera_pan(pan)
-                self.servo.set_camera_pitch(tilt)
+                self._write_pan_tilt(pan, tilt)
 
                 self.current_pan = pan
                 self.current_tilt = tilt
@@ -604,8 +635,8 @@ class PanTiltService:
 
         try:
             # Use configurable center positions instead of hardcoded values
-            success_pan = self.servo.set_camera_pan(self.center_pan, smooth=True)
-            success_tilt = self.servo.set_camera_pitch(self.center_tilt, smooth=True)
+            success_pan, success_tilt = self._write_pan_tilt(self.center_pan, self.center_tilt, smooth=True)
+            self._wait_settled()
 
             if success_pan and success_tilt:
                 self.current_pan = self.center_pan
@@ -765,6 +796,7 @@ class PanTiltService:
                                        start_tilt + (to_tilt - start_tilt) * i / steps, force=True)
                 if i < steps:
                     time.sleep(dt)
+            self._wait_settled()
             moved = max(abs(self.current_pan - start_pan), abs(self.current_tilt - start_tilt))
             return {'ok': True, **self.offsets(), 'limit_reached': bool(limit_reached),
                     'moved_degrees': round(moved, 1)}
@@ -797,6 +829,7 @@ class PanTiltService:
             # The relay waits 6 s for look_at; at look speed a stop-to-stop
             # move takes 12 s, so this uses the scan speed (about 4 s).
             self._glide(to_pan, to_tilt, self.LOOK_AT_SPEED_DPS)
+            self._wait_settled()
             return {'ok': True, **self.offsets(), 'limit_reached': bool(limit_reached)}
         finally:
             self._manual_camera_control = was_manual
@@ -855,6 +888,7 @@ class PanTiltService:
                     partial = True
                     break
                 self._glide(pan, self.center_tilt, self.SCAN_SPEED_DPS)
+                self._wait_settled()
                 time.sleep(settle_s)
                 if time.monotonic() >= deadline_mono:
                     partial = True
