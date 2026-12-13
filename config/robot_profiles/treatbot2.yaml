@@ -33,12 +33,24 @@ camera:
   obsbot_pan_sign: 1
   obsbot_tilt_sign: -1
 controller:
-  max_rpm: 100
+  # 2026-12-13: drive hardware now matches treatbot4 (Cytron MDD10A + 9V brushed
+  # motors, no encoders). Whole controller block copied from treatbot4 (owner request).
+  driver: cytron
+  max_rpm: 110
   max_speed: 80
   min_pwm_threshold: 0
   motor_calibration:
-    left_multiplier: 1.5
+    left_multiplier: 1.0
     right_multiplier: 1.0
+  cytron:
+    left_dir_pin: 17     # physical pin 11
+    left_pwm_pin: 13     # physical pin 33
+    right_dir_pin: 27    # physical pin 13
+    right_pwm_pin: 19    # physical pin 35
+    left_invert: false
+    right_invert: true   # treatbot4 value; flip if a wheel spins backward
+    pwm_freq_hz: 1000
+    max_pwm_pct: 70      # 9V motors on the 14.8V/16.8V rail
   pid:
     kd: 0.0
     ki: 0.0
@@ -48,7 +60,7 @@ controller:
   xbox:
     joystick_deadzone: 0.3
     joystick_scale: 1.0
-description: Backup unit with motor compensation required
+description: Backup unit — Cytron motor driver, 9V brushed motors (treatbot4 drive hardware)
 dispenser:
   # IR through-beam dispense confirmation at the chute (aligned + live-verified
   # 2026-07-10 on this unit — pin idles HIGH when beam locked, card swipe -> LOW).
