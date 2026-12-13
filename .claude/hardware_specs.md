@@ -20,7 +20,7 @@ WIM-Z ships as a small fleet of physically distinct units running one shared cod
 
 **Per-unit notes:**
 - **treatbot1** — Primary demo unit. Matched 1.6Ω/1.7Ω motors, best-calibrated gimbal. IMX500.
-- **treatbot2** — Backup unit. **Drive hardware now matches treatbot4 (2026-12-13): Cytron MDD10A + 9V brushed motors, no encoders**; controller block copied from treatbot4 (L/R 1.0 / 1.0, max PWM 70%, right motor inverted). The old L298N + encoder-motor setup and its L 0.75 compensation no longer apply. Rebuilt battery divider (100k/20k). IMX708 Wide (swapped from IMX500). **AI HAT+ 13 TOPS = Hailo-8L** (swapped 2026-08): needs HEFs compiled for `hailo8l`. The fleet's `dogdetector_14.hef` / `dogpose_14.hef` are HAILO8-only and are rejected at load — `Device arch: HAILO8L, HEF arch: HAILO8`. Ship `_8l` variants alongside; don't recompile the fleet's models.
+- **treatbot2** — Backup unit. **Drive hardware now matches treatbot4 (2026-12-13): Cytron MDD10A + 9V brushed motors, no encoders**; controller block copied from treatbot4 (L/R 1.0 / 1.0, max PWM 70%, right motor inverted). The old L298N + encoder-motor setup and its L 0.75 compensation no longer apply. Rebuilt battery divider (100k/20k). **Camera (2026-12-10 rebuild): OBSBOT Tiny SE USB webcam with its own built-in pan/tilt** (`camera.source: usb`, `gimbal: obsbot`, tilt sign −1); the CSI camera and PCA9685 servo gimbal were removed, so the CSI `rotation` and servo pan/tilt values in its yaml are ignored. **Dispenser on treatbot4's values** (147 steps/slot, 88 reverse steps, `direction_invert: true`, set 2026-12-10/13). **AI HAT+ 13 TOPS = Hailo-8L** (swapped 2026-08): needs HEFs compiled for `hailo8l`. The fleet's `dogdetector_14.hef` / `dogpose_14.hef` are HAILO8-only and are rejected at load — `Device arch: HAILO8L, HEF arch: HAILO8`. Ship `_8l` variants alongside; don't recompile the fleet's models.
 - **treatbot3** — Production #3. Cytron + 9V brushed, IMX708 Wide. High-ratio (~54:1) battery divider.
 - **treatbot4** — Production #4. IMX708 Wide, **variant swapped often** (standard IR-cut ↔ NoIR) — never assume; detector reads libcamera Model (`imx708_wide` / `imx708_wide_noir`) at boot and picks the matching yaml day profile. cam1 CSI port damaged → wired to CSI0.
 - **treatbot5** — Production #5. Cytron + 9V brushed, IMX708 Wide. UART/motor wiring issues resolved May 2026.
@@ -31,7 +31,7 @@ WIM-Z ships as a small fleet of physically distinct units running one shared cod
 | Unit | Battery cal factor | Pan/Tilt center | Dispenser steps/slot | Motor L/R mult | Camera |
 |------|------|------|------|------|------|
 | treatbot1 | 3.595 | 120 / 60 | 137 | 1.2 / 0.9 | IMX500 |
-| treatbot2 | 6.0 | 134 / 90 | 137 | 1.0 / 1.0 (Cytron, since 2026-12-13) | IMX708 Wide |
+| treatbot2 | 6.0 | n/a (OBSBOT built-in gimbal) | 147 | 1.0 / 1.0 (Cytron, since 2026-12-13) | OBSBOT Tiny SE (USB) |
 | treatbot3 | 54.28 | 67 / −12 | 150 | 1.0 / 1.06 | IMX708 Wide |
 | treatbot4 | 5.638 | 67 / 43 | 147 | 1.0 / 1.0 | IMX708 Wide (std/NoIR swapped — detected at boot) |
 | treatbot5 | 51.29 | 46 / 97 | 147 | 1.0 / 1.0 | IMX708 Wide |
@@ -204,7 +204,7 @@ camera_auto_detect=1
 **Why:** Hardcoded `dtoverlay=imx500` forces the IMX500 driver to claim i2c 0x1a, blocking IMX708. With `camera_auto_detect=1` alone, libcamera auto-detects whichever sensor is present.
 
 **Fleet status:**
-- treatbot2: Fixed
+- treatbot2: Fixed (no longer uses a CSI camera since the 2026-12-10 OBSBOT rebuild)
 - treatbot1, 3-5: Need this edit before camera swap
 
 ### Camera Mount System
