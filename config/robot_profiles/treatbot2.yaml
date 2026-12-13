@@ -64,11 +64,12 @@ dispenser:
   irun: 31
   max_retries: 3
   microstepping: 8
-  reverse_steps: 75
+  reverse_steps: 88          # 2026-12-10: treatbot4 values (owner request)
   sgthrs: 0
-  shaft_invert: true
+  shaft_invert: false        # treatbot4 value. On this driver board the shaft bit does not reverse the motor.
+  direction_invert: true     # 2026-12-13: flips the DIR pin -> dispense turns counter-clockwise (verified on hardware)
   step_delay: 0.006
-  steps_per_slot: 137
+  steps_per_slot: 147        # 2026-12-10: treatbot4 values (owner request)
 robot_id: treatbot2
 servo:
   slow_pulse: 1600

@@ -126,9 +126,14 @@ class DispenserService:
         self.chopper_mode = (getattr(robot_config.dispenser, 'chopper_mode', None)
                              or 'stealthchop').lower()
 
-        # Direction constants (fixed — polarity handled by TMC2209 shaft bit)
+        # Direction constants. Polarity is normally handled by the TMC2209 shaft
+        # bit (shaft_invert). direction_invert swaps the DIR pin levels instead,
+        # for driver boards where the shaft bit reads back set but does not
+        # reverse the motor (treatbot2, 2026-12-13). Default off = unchanged.
         self.CW = 1   # Clockwise = dispense direction
         self.CCW = 0   # Counter-clockwise = reverse/unjam
+        if getattr(robot_config.dispenser, 'direction_invert', False):
+            self.CW, self.CCW = 0, 1
         self.shaft_invert = robot_config.dispenser.shaft_invert
 
         # IR through-beam dispense confirmation (spec dispensed_confirmed).
