@@ -85,6 +85,13 @@ class DetectorService:
     Handles mode-based pipeline switching
     """
 
+    # One camera open at a time (class-level: the service is a singleton).
+    # 2026-12-14 on tb2: POST /camera/reinitialize and the loop's periodic
+    # retry opened the USB camera together; the second assignment to
+    # self.camera dropped the first handle unreleased and the device stayed
+    # busy until a service restart.
+    _camera_init_lock = threading.RLock()
+
     def __init__(self):
         self.bus = get_bus()
         self.state = get_state()
@@ -239,6 +246,10 @@ class DetectorService:
 
     def _initialize_camera(self) -> bool:
         """Initialize camera for frame capture"""
+        with self._camera_init_lock:
+            return self._initialize_camera_locked()
+
+    def _initialize_camera_locked(self) -> bool:
         try:
             from core.vision.usb_camera import usb_camera_selected
             if usb_camera_selected():
@@ -338,6 +349,15 @@ class DetectorService:
         global_camera_info() check, no `pkill libcamera`, and no saved
         calibration: the USB camera keeps its own auto exposure / white balance."""
         from core.vision.usb_camera import usb_camera_from_config
+        if getattr(self, 'camera', None) is not None:
+            # Never drop a live handle: release it before opening another
+            try:
+                self.camera.stop()
+                self.camera.close()
+            except Exception as e:
+                self.logger.warning(f"Error closing previous USB camera: {e}")
+            self.camera = None
+            self.camera_initialized = False
         try:
             self.logger.info("Initializing USB camera for detection...")
             self.camera = usb_camera_from_config()
@@ -491,6 +511,10 @@ class DetectorService:
 
     def _reinitialize_camera(self):
         """Attempt to reinitialize camera after errors"""
+        with self._camera_init_lock:
+            self._reinitialize_camera_locked()
+
+    def _reinitialize_camera_locked(self):
         try:
             # Close existing camera
             if self.camera:
