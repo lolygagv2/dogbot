@@ -140,3 +140,19 @@ def test_usb_capture_raises_on_stale_frame(monkeypatch):
     cam._frame, cam._frame_ts = np.zeros((48, 64, 3), np.uint8), __import__('time').monotonic() - 1.0
     with pytest.raises(RuntimeError, match='usb_camera_no_frame'):
         cam.capture_array()
+
+
+def test_usb_capture_size_follows_mode(monkeypatch):
+    """Profile 1920x1080 is the maximum: coach/idle open at 720p, drive at 1080p."""
+    from core.vision import usb_camera as uc
+    monkeypatch.setattr(uc, 'find_usb_device', lambda m: '/dev/fake')
+    cam = uc.UsbCamera(match='X', width=1920, height=1080)
+    for main, want in (((640, 640), (1280, 720)),       # coach
+                       ((1280, 720), (1280, 720)),      # idle / silent guardian
+                       ((1920, 1080), (1920, 1080))):   # manual / photography
+        cam.configure(cam.create_video_configuration(main={'size': main}, lores={'size': (640, 640)}))
+        assert (cam.width, cam.height) == want, main
+    # A 720p profile never opens bigger than 720p
+    small = uc.UsbCamera(match='X', width=1280, height=720)
+    small.configure(small.create_video_configuration(main={'size': (1920, 1080)}))
+    assert (small.width, small.height) == (1280, 720)

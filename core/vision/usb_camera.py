@@ -35,6 +35,14 @@ REOPEN_INTERVAL_S = 2.0      # retry period while the device is gone
 
 MODEL_NAME = 'obsbot_tiny_se'
 
+# Capture size follows the mode (2026-12-14, tb2): the profile's usb_width x
+# usb_height is the MOST the camera is opened at. A mode whose main stream fits
+# in STANDARD_CAPTURE (idle, silent guardian, coach at 640x640) is captured at
+# STANDARD_CAPTURE; only bigger ones (manual/drive, photography at 1080p) open
+# the camera at the full profile size. Measured on tb2: 1080p MJPG costs
+# ~12 ms/frame to decode vs ~4 ms at 720p, and cost coach ~9% of its frames.
+STANDARD_CAPTURE = (1280, 720)
+
 
 def find_usb_device(match: str) -> Optional[str]:
     """First /dev/v4l/by-id/*{match}*video-index0 path, or None."""
@@ -57,8 +65,10 @@ class UsbCamera:
     def __init__(self, match: str = '', width: int = 1280, height: int = 720,
                  fps: int = 30, fourcc: str = 'MJPG'):
         self.match = match
-        self.width = int(width)
-        self.height = int(height)
+        self.max_width = int(width)        # profile usb_width / usb_height
+        self.max_height = int(height)
+        self.width = self.max_width        # capture size the next open uses
+        self.height = self.max_height
         self.fps = int(fps)
         self.fourcc = (fourcc or 'MJPG')[:4]
         self.device: Optional[str] = None
@@ -106,11 +116,22 @@ class UsbCamera:
 
     def configure(self, config: Optional[Dict[str, Any]]) -> None:
         config = config or {}
-        main = _size(config.get('main')) or (self.width, self.height)
+        main = _size(config.get('main')) or (self.max_width, self.max_height)
         lores = _size(config.get('lores'))
         self._sizes = {'main': main, 'lores': lores}
         self.camera_config = config
-        logger.info(f"USB camera configured: main={main} lores={lores}")
+        self.width, self.height = self.capture_size_for(main)
+        logger.info(f"USB camera configured: main={main} lores={lores} "
+                    f"capture={self.width}x{self.height}")
+
+    def capture_size_for(self, main: Tuple[int, int]) -> Tuple[int, int]:
+        """Smallest capture that covers `main`: STANDARD_CAPTURE, or the
+        profile maximum when main is bigger. Never above the profile maximum."""
+        std_w, std_h = STANDARD_CAPTURE
+        if (main[0] <= std_w and main[1] <= std_h
+                and std_w <= self.max_width and std_h <= self.max_height):
+            return std_w, std_h
+        return self.max_width, self.max_height
 
     # ------------------------------------------------------------- lifecycle
 
