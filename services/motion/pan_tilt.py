@@ -75,6 +75,7 @@ class PanTiltService:
         self.COACH_TILT_LIMITS = (25, 85)
         self._tilt_down_sign = 1.0  # +1: larger tilt = down (default); -1: larger tilt = up
         self.pan_units_per_degree = 1.0
+        self.app_angle_scale = 1.0  # app D-pad offset multiplier (camera.app_angle_scale)
 
         # Load gimbal config from robot profile
         try:
@@ -96,6 +97,7 @@ class PanTiltService:
                 self._tilt_down_sign = -1.0 if cam.get('tilt_convention', 'down') == 'up' else 1.0
                 # Pan servo units per real degree of turn (1.0 = units are degrees)
                 self.pan_units_per_degree = float(cam.get('pan_units_per_degree', 1.0) or 1.0)
+                self.app_angle_scale = float(cam.get('app_angle_scale', 1.0) or 1.0)
                 self.logger.info(f"Gimbal limits from config: pan={self.pan_limits}, tilt={self.tilt_limits}")
         except Exception as e:
             self.logger.warning(f"Could not load gimbal config, using defaults: {e}")

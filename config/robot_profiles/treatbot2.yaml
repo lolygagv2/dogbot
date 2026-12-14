@@ -10,15 +10,34 @@ battery:
 camera:
   coach_pan_max: 145
   coach_pan_min: 55
-  coach_tilt_max: 85
-  coach_tilt_min: 25
+  # 2026-12-14: tilt flipped to tilt_convention up (larger = camera UP, as on
+  # tb4/tb5) so the app D-pad's UP goes up; obsbot_tilt_sign flipped to +1 with
+  # it, so assistant look/look_at and coach nudges point the same way as before.
+  # Coach tilt was 25..85, left over from the servo gimbal: on the OBSBOT that
+  # was 5..65 deg UP only, so a low dog tilted the camera up. Now 20 deg down
+  # to 45 deg up.
+  coach_tilt_max: 135
+  coach_tilt_min: 70
+  # Range = what the OBSBOT can do, measured 2026-12-14 (camera deg = value - center):
+  #   pan  +/-130 deg (hardware max) -> 4..264
+  #   tilt up +90 (hardware max)     -> 180
+  #   tilt down -20                  -> 70. By -20 the robot's own speaker dome
+  #   fills the bottom of the frame, by -40 the frame is all robot body, and
+  #   between -70 and -80 the OBSBOT goes into its privacy sleep (black video
+  #   that does not recover until the stream is reopened). Never lower this
+  #   past about -45.
   pan_center: 134
-  pan_max: 270
-  pan_min: -10
+  pan_max: 264
+  pan_min: 4
   rotation: 180
   tilt_center: 90
-  tilt_max: 250
-  tilt_min: 45
+  tilt_convention: up
+  tilt_max: 180
+  tilt_min: 70
+  # App D-pad (servo pan/tilt) offsets are multiplied by this: 0.8 = each tap
+  # moves 20% less (owner request 2026-12-14). It also scales the furthest
+  # the app can reach, which the app itself clamps.
+  app_angle_scale: 0.8
   # 2026-12-10 MP&D rebuild: CSI camera + PCA9685 gimbal replaced by an OBSBOT
   # Tiny SE (USB UVC webcam with its own 2-axis pan/tilt). `rotation` above is
   # the CSI value and is ignored while source is usb (usb_rotation is used).
@@ -31,7 +50,7 @@ camera:
   usb_rotation: 0
   gimbal: obsbot
   obsbot_pan_sign: 1
-  obsbot_tilt_sign: -1
+  obsbot_tilt_sign: 1
 controller:
   # 2026-12-13: drive hardware now matches treatbot4 (Cytron MDD10A + 9V brushed
   # motors, no encoders). Whole controller block copied from treatbot4 (owner request).

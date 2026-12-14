@@ -5829,7 +5829,9 @@ async def servo_pan_contract(request: ServoAngleRequest):
 
         # Offset from the per-robot calibrated center; move_camera() clamps to
         # the profile's pan_limits via _move_to_position().
-        target_pan = pantilt.center_pan + request.angle
+        # camera.app_angle_scale (<1 = finer D-pad steps on this robot)
+        target_pan = pantilt.center_pan + request.angle * pantilt.app_angle_scale
+        logger.info(f"SERVO_APP: pan angle={request.angle} -> pan={target_pan:.1f}")
         pantilt.move_camera(pan=target_pan)
         return {"success": True}
     except Exception as e:
@@ -5850,7 +5852,9 @@ async def servo_tilt_contract(request: ServoAngleRequest):
 
         # Offset from the per-robot calibrated center; move_camera() clamps to
         # the profile's tilt_limits via _move_to_position().
-        target_tilt = pantilt.center_tilt + request.angle
+        # camera.app_angle_scale (<1 = finer D-pad steps on this robot)
+        target_tilt = pantilt.center_tilt + request.angle * pantilt.app_angle_scale
+        logger.info(f"SERVO_APP: tilt angle={request.angle} -> tilt={target_tilt:.1f}")
         pantilt.move_camera(tilt=target_tilt)
         return {"success": True}
     except Exception as e:
