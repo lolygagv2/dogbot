@@ -715,8 +715,11 @@ class RelayClient:
         session_id = data.get('session_id')
         reason = data.get('reason', '')
         known = bool(self._webrtc_service and self._webrtc_service.has_session(session_id))
+        # Name the frame: session_ended and webrtc_close share this handler,
+        # and on 2026-12-14 telling them apart took a relay-log cross-check.
+        frame = data.get('type') or 'webrtc_close'
         self.logger.info(
-            f"[WEBRTC] Close request: session={session_id}"
+            f"[WEBRTC] Close request ({frame}): session={session_id}"
             f"{f' reason={reason}' if reason else ''}"
             f"{'' if known else ' (session unknown to this robot)'} - mode unchanged")
         self._cancel_answer_watchdog(session_id)
