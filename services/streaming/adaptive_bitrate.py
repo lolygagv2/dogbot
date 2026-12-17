@@ -81,6 +81,16 @@ class AdaptiveBitrateController:
     # clean link is treated as "floored/unreliable", not as a real constraint.
     # (Before: 256k read as constrained -> step-down 5 s after every step-up.)
     REMB_FLOOR_TOLERANCE = 1.6
+    # The receiver's estimate only ever sits a little above what it is being
+    # sent (aiortc never probes higher), so when the encoder has less to send
+    # than its target — a still or simple picture — the estimate settles at
+    # roughly 1.5x the real send rate, wherever that is, not just at the VP8
+    # floor. Hotspot sessions 2026-12-09/10: loss 0%, rtt < 25 ms, estimate
+    # 411k-514k (above the floor band), read as "constrained" -> six
+    # step-downs, each 7 s after a step-up. When the measured send rate is
+    # below this fraction of the estimate, the estimate is not what is holding
+    # the stream back and says nothing about the link.
+    SEND_LIMITED_RATIO = 0.80
 
     def __init__(self, session_id: str, pc, video_track, logger=None,
                  on_change: Optional[Callable] = None):
@@ -109,6 +119,8 @@ class AdaptiveBitrateController:
         # loss/rtt are just their 0.0 initial values — a never-connected session
         # looks "perfect" and must not step up (or show bars) on that.
         self._media_confirmed = False
+        # Video bytes-sent counter at the previous tick -> measured send rate.
+        self._sent_prev: Optional[tuple] = None
 
     # --- lifecycle -------------------------------------------------------
 
@@ -215,8 +227,10 @@ class AdaptiveBitrateController:
                 self.logger.debug(f"[ABR] on_change callback error: {e}")
 
     async def _read_stats(self):
-        """Return (loss_fraction 0-1, rtt_seconds, observed_bitrate or None)."""
+        """Return (loss_fraction 0-1, rtt_seconds, observed_bitrate or None,
+        measured video send rate in bit/s or None)."""
         loss, rtt = self._loss, self._rtt
+        sent_bytes = None
         try:
             report = await self.pc.getStats()
             for stat in report.values():
@@ -232,6 +246,9 @@ class AdaptiveBitrateController:
                     rtt_val = getattr(stat, "roundTripTime", None)
                     if rtt_val:
                         rtt = rtt_val
+                elif (type(stat).__name__ == "RTCOutboundRtpStreamStats"
+                      and getattr(stat, "kind", None) == "video"):
+                    sent_bytes = (sent_bytes or 0) + (getattr(stat, "bytesSent", 0) or 0)
         except Exception as e:
             self.logger.debug(f"[ABR] getStats error: {e}")
 
@@ -240,7 +257,17 @@ class AdaptiveBitrateController:
         enc = self._encoder()
         if enc is not None and hasattr(enc, "target_bitrate"):
             observed = enc.target_bitrate
-        return loss, rtt, observed
+
+        # What actually went out since the last tick (None on the first one).
+        sent_bps = None
+        now = time.monotonic()
+        if sent_bytes is not None:
+            if self._sent_prev is not None:
+                prev_bytes, prev_t = self._sent_prev
+                if now - prev_t > 0.5 and sent_bytes >= prev_bytes:
+                    sent_bps = int((sent_bytes - prev_bytes) * 8 / (now - prev_t))
+            self._sent_prev = (sent_bytes, now)
+        return loss, rtt, observed, sent_bps
 
     async def _run(self) -> None:
         ticks = 0
@@ -249,7 +276,7 @@ class AdaptiveBitrateController:
                 await asyncio.sleep(self.LOOP_INTERVAL)
                 if not self._running:
                     break
-                loss, rtt, observed = await self._read_stats()
+                loss, rtt, observed, sent_bps = await self._read_stats()
                 self._loss, self._rtt = loss, rtt
                 # Periodic INFO trace of the raw step-up/down inputs — without
                 # this the journal can't answer "why is it stuck at low?"
@@ -259,13 +286,14 @@ class AdaptiveBitrateController:
                     self.logger.info(
                         f"[ABR] {self.session_id}: stats loss={loss:.1%} "
                         f"rtt={rtt * 1000:.0f}ms observed={obs_k} "
+                        f"sent={f'{sent_bps // 1000}k' if sent_bps is not None else 'none'} "
                         f"cap={self.current_tier.bitrate // 1000}k "
                         f"media_confirmed={self._media_confirmed} "
                         f"tier={self.current_tier.name}"
                     )
                 # Adaptive decision — skipped under manual override.
                 if self._manual_tier is None:
-                    self._evaluate(loss, rtt, observed)
+                    self._evaluate(loss, rtt, observed, sent_bps)
                 # Status heartbeat every tick so the app indicator stays
                 # current (bars/loss/rtt) even without a tier change.
                 if self.on_change:
@@ -285,7 +313,7 @@ class AdaptiveBitrateController:
             return self.STEP_UP_HOLD_AFTER_DOWN
         return self.STEP_UP_HOLD
 
-    def _evaluate(self, loss: float, rtt: float, observed) -> None:
+    def _evaluate(self, loss: float, rtt: float, observed, sent_bps=None) -> None:
         now = time.monotonic()
         cap = self.current_tier.bitrate
 
@@ -303,9 +331,15 @@ class AdaptiveBitrateController:
         self._remb_floored = remb_floored
 
         # REMB signal: aiortc pulled target_bitrate below our cap -> constrained.
+        # ...unless the encoder is sending well under that estimate on a clean
+        # link: then the picture, not the link, sets the rate (SEND_LIMITED_RATIO).
+        send_limited = (observed is not None and sent_bps is not None and clean_link
+                        and self._media_confirmed
+                        and sent_bps < observed * self.SEND_LIMITED_RATIO)
         remb_constrained = (observed is not None and not remb_floored
+                            and not send_limited
                             and observed < cap * self.BITRATE_CONSTRAINED)
-        remb_headroom = (observed is None or remb_floored
+        remb_headroom = (observed is None or remb_floored or send_limited
                          or observed >= cap * self.BITRATE_HEADROOM)
 
         net_bad = (loss > self.LOSS_BAD) or (rtt > self.RTT_BAD)

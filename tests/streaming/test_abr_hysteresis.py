@@ -38,10 +38,10 @@ def make(clock):
     return c
 
 
-def tick(c, clock, loss=0.0, rtt=0.07, observed=None, n=1):
+def tick(c, clock, loss=0.0, rtt=0.07, observed=None, n=1, sent=None):
     for _ in range(n):
         clock.advance(c.LOOP_INTERVAL)
-        c._evaluate(loss, rtt, observed)
+        c._evaluate(loss, rtt, observed, sent)
 
 
 def test_all_tiers_16_9():
@@ -83,6 +83,33 @@ def test_real_remb_constraint_still_steps_down():
     tick(c, clock, observed=600_000, n=2)
     assert c.current_tier.name == "high", "REMB-only needs 3 ticks"
     tick(c, clock, observed=600_000, n=1)
+    assert c.current_tier.name == "medium"
+
+
+def test_send_limited_estimate_does_not_flap():
+    # Hotspot 2026-12-09/10: loss 0%, rtt < 25 ms, estimate 411k-514k (above
+    # the floor band) because a simple picture needed only ~300k. Was: step
+    # down 7 s after every step up.
+    clock = Clock(); c = make(clock)
+    tick(c, clock, rtt=0.008, observed=436_000, sent=290_000, n=40)
+    assert c.current_tier.name == "high", c.current_tier.name
+    tick(c, clock, rtt=0.008, observed=514_000, sent=340_000, n=40)
+    assert c.current_tier.name == "high", "stepped down on a send-limited estimate"
+
+
+def test_estimate_the_encoder_is_filling_still_steps_down():
+    # The encoder is sending right at the estimate: the link is the limit.
+    clock = Clock(); c = make(clock)
+    tick(c, clock, observed=1_400_000, sent=1_350_000, n=40)
+    assert c.current_tier.name == "high"
+    tick(c, clock, observed=600_000, sent=590_000, n=3)
+    assert c.current_tier.name == "medium"
+
+
+def test_send_limited_never_hides_loss():
+    clock = Clock(); c = make(clock)
+    tick(c, clock, observed=436_000, sent=290_000, n=40)
+    tick(c, clock, loss=0.08, observed=436_000, sent=290_000, n=2)
     assert c.current_tier.name == "medium"
 
 
