@@ -70,10 +70,15 @@ class LedService:
             'solid_off': self._pattern_off,
             # Alert patterns
             'warning': self._pattern_warning,
+            # Power-button long press accepted (network cancel -> AP mode)
+            'network_cancel': self._pattern_network_cancel,
+            'network_cancel_done': self._pattern_network_cancel_done,
         }
 
         # Pattern state
         self.current_pattern = 'off'
+        self.current_color = None
+        self._net_cancel_started = 0.0
         self.pattern_thread = None
         self.pattern_running = False
         self._stop_pattern = threading.Event()
@@ -163,6 +168,7 @@ class LedService:
 
         try:
             self.current_pattern = pattern_name
+            self.current_color = color
 
             # Update state
             self.state.update_hardware(led_pattern=pattern_name)
@@ -894,6 +900,84 @@ class LedService:
 
         self.led.pixels.fill((0, 0, 0))
         self.led.pixels.show()
+
+    # ========== NETWORK CANCEL (power-button long press) ==========
+    # The only other cue is the AP voice line, which is silent when the
+    # volume is down and only plays once the hotspot is up (10-20 s after the
+    # 5 s hold). These give a volume-independent "you can let go now".
+
+    NET_CANCEL_MIN_FLASH_S = 2.0   # visible even when the AP was already up
+    NET_CANCEL_DONE_HOLD_S = 5.0   # solid cyan once the hotspot is up
+
+    def _pattern_network_cancel(self, duration: Optional[float], color: Optional[str], **kwargs) -> None:
+        """Fast cyan flash: long press accepted, switching to the hotspot."""
+        if not self.led.pixels:
+            return
+        cyan = self.colors['cyan']
+        max_duration = duration if duration else 60.0   # never flash forever
+        start_time = time.time()
+        while not self._should_stop() and (time.time() - start_time) < max_duration:
+            self.led.pixels.fill(cyan)
+            self.led.pixels.show()
+            time.sleep(0.12)
+            if self._should_stop():
+                break
+            self.led.pixels.fill((0, 0, 0))
+            self.led.pixels.show()
+            time.sleep(0.12)
+
+    def _pattern_network_cancel_done(self, duration: Optional[float], color: Optional[str], **kwargs) -> None:
+        """Solid cyan: the hotspot is up."""
+        if not self.led.pixels:
+            return
+        cyan = self.colors['cyan']
+        hold = duration if duration else self.NET_CANCEL_DONE_HOLD_S
+        start_time = time.time()
+        while not self._should_stop() and (time.time() - start_time) < hold:
+            self.led.pixels.fill(cyan)   # re-sent: see _hold_solid
+            self.led.pixels.show()
+            time.sleep(0.3)
+
+    def begin_network_cancel(self) -> Tuple[str, Optional[str]]:
+        """Start the 'long press accepted' flash.
+
+        Returns the (pattern, color) that was showing, for end_network_cancel
+        to put back.
+        """
+        previous = (self.current_pattern, self.current_color)
+        if previous[0] in ('network_cancel', 'network_cancel_done'):
+            previous = ('idle', None)
+        self._net_cancel_started = time.time()
+        self.set_pattern('network_cancel')
+        return previous
+
+    def end_network_cancel(self, ok: bool, previous: Tuple[str, Optional[str]],
+                           sleep=time.sleep) -> None:
+        """Finish the cue: solid cyan when the hotspot is up, the warning
+        flash when it failed, then back to what was showing before.
+
+        Blocks for the length of the cue — call it from a worker thread. If
+        anything else took the strip in the meantime (mode change, app), it
+        keeps it: we only ever replace our own patterns.
+        """
+        if self.current_pattern != 'network_cancel':
+            return
+        remaining = self.NET_CANCEL_MIN_FLASH_S - (time.time() - self._net_cancel_started)
+        if remaining > 0:
+            sleep(remaining)
+            if self.current_pattern != 'network_cancel':
+                return
+
+        if ok:
+            result, hold = 'network_cancel_done', self.NET_CANCEL_DONE_HOLD_S
+        else:
+            result, hold = 'warning', 3.0
+        self.set_pattern(result, duration=hold)
+        sleep(hold + 0.3)
+        if self.current_pattern != result:
+            return
+        pattern, color = previous
+        self.set_pattern(pattern if pattern in self.patterns else 'idle', color=color)
 
     # ========== END API CONVENIENCE PATTERNS ==========
 

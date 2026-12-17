@@ -4312,6 +4312,19 @@ async def network_cancel():
     already = wifi.is_ap_mode()
 
     def _work():
+        # LED cue first: it is the only feedback that works with the volume
+        # down, and the only one that arrives while the button is still held
+        # (the voice line waits for the hotspot, 10-20 s later).
+        led = led_previous = None
+        try:
+            from services.media.led import get_led_service
+            led = get_led_service()
+            led_previous = led.begin_network_cancel()
+        except Exception as e:
+            led = None
+            logger.debug(f"Network cancel LED cue failed: {e}")
+
+        ok = False
         try:
             ok = wifi.raise_local_ap(reason="network_cancel")
             logger.warning(
@@ -4324,6 +4337,12 @@ async def network_cancel():
                     logger.debug(f"AP announce audio failed: {e}")
         except Exception as e:
             logger.error(f"Network cancel error: {e}")
+
+        if led is not None:
+            try:
+                led.end_network_cancel(ok, led_previous)
+            except Exception as e:
+                logger.debug(f"Network cancel LED finish failed: {e}")
 
     threading.Thread(target=_work, name="NetworkCancel", daemon=True).start()
     return JSONResponse(status_code=202, content={
