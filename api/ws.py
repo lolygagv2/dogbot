@@ -557,8 +557,15 @@ class TreatBotWebSocketServer:
                 if _loop is not None:
                     asyncio.run_coroutine_threadsafe(self.manager.send_to_one(_ws, frame), _loop)
 
+            # The app's {"type": "command", ..., "data": {...}} wrapper is
+            # flattened by handle_message before it gets here, so the
+            # parameters are then top-level and there is no "data" key. Read
+            # both shapes; reading only "data" answered every AP-mode mode
+            # tap with invalid_mode (mode None), 2026-12-17.
             inner = data.get("data") if isinstance(data.get("data"), dict) else {}
-            args = {k: v for k, v in inner.items() if k != "timestamp"}
+            flat = {k: v for k, v in data.items()
+                    if k not in ("type", "command", "command_id", "data", "device_id")}
+            args = {k: v for k, v in {**flat, **inner}.items() if k != "timestamp"}
             args["source"] = "app"
             get_tool_dispatcher().dispatch(
                 {"name": command, "id": data.get("command_id"), "args": args, "transport": "local"},

@@ -86,7 +86,7 @@ async def main():
             break
         await asyncio.sleep(0.05)
     cr = sock.of_type("command_result")
-    check(cr and cr[0]["command_id"] == "c-77" and cr[0]["ok"] is True and cr[0]["result"]["got"] == 5,
+    check(cr and cr[0]["command_id"] == "c-77" and cr[0].get("success", cr[0].get("ok")) is True and cr[0]["result"]["got"] == 5,
           f"command_id frame -> command_result on the local socket ({cr[:1]})")
     resp = sock.of_type("command_response")
     check(resp and resp[0]["data"].get("accepted") is True, "command_response acknowledges acceptance")
@@ -121,6 +121,40 @@ async def main():
     check(resp and resp[0]["data"]["success"] and resp[0]["data"]["event"].get("ignored") is True,
           "mark_departure is answered but ignored")
     check(not sock.events("departure"), "no departure event any more")
+
+    # set_mode / select_dog / set_sleep in every frame shape the app and the
+    # relay use. 2026-12-17: the wrapped app frame is flattened before the
+    # branch runs, the branch read only "data", and every AP-mode mode tap
+    # came back invalid_mode (mode None).
+    seen = {}
+    for name in ("set_mode", "select_dog", "set_sleep"):
+        disp.register(ToolSpec(name, lambda a, c, _n=name: (seen.__setitem__(_n, dict(a)), {'ok': True})[1], 5.0))
+
+    async def sent(frame, name):
+        seen.pop(name, None)
+        await srv._handle_client_message(sock, json.dumps(frame))
+        for _ in range(40):
+            if name in seen:
+                break
+            await asyncio.sleep(0.05)
+        return seen.get(name, {})
+
+    got = await sent({"type": "command", "device_id": "local_robot", "command": "set_mode", "command_id": "m-1",
+                      "data": {"mode": "coach", "dog_id": "d1", "reason": "tap", "timestamp": 1}}, "set_mode")
+    check(got.get("mode") == "coach" and got.get("dog_id") == "d1" and got.get("source") == "app"
+          and "timestamp" not in got and "command_id" not in got,
+          f"wrapped app frame (params in data) -> set_mode gets its mode ({got})")
+    got = await sent({"type": "command", "command": "set_mode", "command_id": "m-2", "timestamp": 1,
+                      "mode": "manual", "dog_id": None, "reason": "tap"}, "set_mode")
+    check(got.get("mode") == "manual", f"flat frame (params top-level) -> set_mode gets its mode ({got})")
+    got = await sent({"command": "set_mode", "command_id": "m-3", "data": {"mode": "idle"}}, "set_mode")
+    check(got.get("mode") == "idle", f"unwrapped frame with data -> set_mode gets its mode ({got})")
+    got = await sent({"type": "command", "command": "set_sleep", "command_id": "m-4",
+                      "data": {"asleep": True}}, "set_sleep")
+    check(got.get("asleep") is True, f"wrapped set_sleep gets asleep ({got})")
+    got = await sent({"type": "command", "command": "select_dog", "command_id": "m-5",
+                      "data": {"dog_id": "d2"}}, "select_dog")
+    check(got.get("dog_id") == "d2", f"wrapped select_dog gets dog_id ({got})")
 
 
 if __name__ == "__main__":
