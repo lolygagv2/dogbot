@@ -56,7 +56,7 @@
   </div>
 
   <p class="dim">On the robot's own hotspot this page is at <b>http://192.168.4.1:8000/wifi</b>.
-  Scanning from the hotspot drops it for about five seconds; rejoin it if your phone lets go.</p>
+  Scanning from the hotspot drops it for about 20 seconds. If your phone lets go, rejoin the hotspot: the list of networks appears by itself.</p>
 </main>
 <script>
 let status = {};
@@ -71,7 +71,7 @@ async function loadStatus() {
       ? 'Robot is running its own hotspot (not on a WiFi network).'
       : (status.ssid ? `Connected to “${status.ssid}” at ${status.ip || '?'}` +
          (status.internet === false ? ' (no internet)' : '') : 'Not connected.');
-    $('scanNote').textContent = status.mode === 'ap' ? ' The hotspot drops for ~5 s during a scan.' : '';
+    $('scanNote').textContent = status.mode === 'ap' ? ' The hotspot drops for about 20 s during a scan; the list is kept and shown when you are back.' : '';
   } catch (e) { $('now').textContent = 'Robot not reachable.'; }
 }
 
@@ -101,19 +101,69 @@ async function forget(c) {
   loadSaved(); loadStatus();
 }
 
+function ago(t) {
+  const s = Math.max(0, Math.round(Date.now() / 1000 - t));
+  return s < 90 ? `${s} s ago` : `${Math.round(s / 60)} min ago`;
+}
+
+function showNets(d, note) {
+  const seen = new Set();
+  const nets = (d.networks || []).filter(n => n.ssid && !seen.has(n.ssid) && seen.add(n.ssid));
+  $('nets').innerHTML = (note ? `<p class="dim">${esc(note)}</p>` : '') + (nets.map((n, i) =>
+    `<div class="row"><div class="grow">${esc(n.ssid)} <span class="dim">${n.signal ?? ''}% ${n.secured ? '🔒' : 'open'}</span></div>
+     <button data-i="${i}">Choose</button></div>`).join('') || '<p class="dim">No networks found.</p>');
+  $('nets').querySelectorAll('button').forEach(b => b.onclick = () => showJoin(nets[b.dataset.i].ssid));
+}
+
+// A fetch that gives up, so a request sent while the hotspot is down cannot hang.
+async function getJson(url, ms) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms);
+  try { return await (await fetch(url, {signal: c.signal, cache: 'no-store'})).json(); }
+  finally { clearTimeout(t); }
+}
+
+// On the hotspot: show what the robot saw just before the hotspot started, no scan needed.
+async function loadCached() {
+  try {
+    const d = await getJson('/system/wifi/scan?cached=1', 4000);
+    if (d.scanning) { $('scanBtn').disabled = true; waitForScan(null, 0); return; }
+    if (d.scanned_at && (d.networks || []).length) showNets(d, `Seen ${ago(d.scanned_at)}. Scan again only if yours is missing.`);
+  } catch (e) { /* not reachable yet */ }
+}
+
 async function scan() {
   $('scanBtn').disabled = true; say('Scanning…');
-  try {
-    const d = await (await fetch('/system/wifi/scan')).json();
-    const seen = new Set();
-    const nets = (d.networks || []).filter(n => n.ssid && !seen.has(n.ssid) && seen.add(n.ssid));
-    $('nets').innerHTML = nets.map((n, i) =>
-      `<div class="row"><div class="grow">${esc(n.ssid)} <span class="dim">${n.signal ?? ''}% ${n.secured ? '🔒' : 'open'}</span></div>
-       <button data-i="${i}">Choose</button></div>`).join('') || '<p class="dim">No networks found.</p>';
-    $('nets').querySelectorAll('button').forEach(b => b.onclick = () => showJoin(nets[b.dataset.i].ssid));
-    say(d.success ? '' : (d.error || 'Scan failed.'), d.success ? '' : 'bad');
-  } catch (e) { say('Scan interrupted. If you are on the robot hotspot, rejoin it and scan again.', 'bad'); }
+  let d;
+  try { d = await getJson('/system/wifi/scan', 20000); }
+  catch (e) {
+    // On the hotspot the robot may already have started; the list is kept for us.
+    if (status.mode === 'ap') { waitForScan(null, 0); return; }
+    say('Scan failed: robot not reachable.', 'bad'); $('scanBtn').disabled = false; return;
+  }
+  if (d.scanning) { waitForScan(d.scanned_at, 0); return; }
+  showNets(d);
+  say(d.success ? '' : (d.error || 'Scan failed.'), d.success ? '' : 'bad');
   $('scanBtn').disabled = false;
+}
+
+// The hotspot is down while the robot scans. Keep asking; the robot keeps the
+// list, so it shows up here as soon as this phone is back on the hotspot.
+async function waitForScan(before, n) {
+  if (n > 90) {
+    say('Still no answer. Rejoin the robot hotspot in your phone\'s WiFi settings, then reload this page: the list will be here.', 'bad');
+    $('scanBtn').disabled = false; return;
+  }
+  say(n < 10 ? 'Scanning. The robot hotspot goes away for about 20 seconds.'
+             : 'Scan done on the robot. If your phone left the robot hotspot, rejoin it in WiFi settings. The list will appear here by itself.');
+  try {
+    const d = await getJson('/system/wifi/scan?cached=1', 3000);
+    if (!d.scanning && (before === null ? n >= 2 : d.scanned_at !== before)) {
+      showNets(d, d.scan_error ? `Scan problem: ${d.scan_error}. Showing the last list.` : `Scanned ${ago(d.scanned_at)}.`);
+      say(''); $('scanBtn').disabled = false; return;
+    }
+  } catch (e) { /* hotspot is down or this phone is on another network */ }
+  setTimeout(() => waitForScan(before, n + 1), 2000);
 }
 
 function showJoin(ssid) { $('join').style.display = 'block'; $('ssid').value = ssid; $('pw').value = ''; (ssid ? $('pw') : $('ssid')).focus(); }
@@ -145,7 +195,7 @@ async function poll(ssid, n) {
   setTimeout(() => poll(ssid, n + 1), 2000);
 }
 
-loadStatus(); loadSaved();
+loadStatus().then(() => { if (status.mode === 'ap') loadCached(); }); loadSaved();
 </script>
 </body>
 </html>

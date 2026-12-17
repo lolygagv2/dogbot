@@ -183,6 +183,64 @@ def test_no_flag_is_noop(tmp_path):
     assert consume(bot, _quiet_manager()) is False
 
 
+# --- Scan from the WiFi page while on the hotspot (2026-12-17) ---------------
+# The scan has to drop the AP, so the phone that asked never got the answer and
+# every retry dropped the AP again. The result is now kept for the phone to
+# read (cached_scan) once it is back on the same, still sticky, AP.
+
+def _ap_manager(scan_results):
+    wifi = _quiet_manager(ap_up=True)
+    wifi.ap_deliberate = True
+    wifi._cached_networks = [{'ssid': 'Old', 'signal': 40, 'security': 'WPA2', 'secured': True}]
+    wifi._cached_at = 100.0
+    events = []
+    results = list(scan_results)
+    wifi.stop_hotspot = lambda: (events.append('stop'), setattr(wifi, 'ap_deliberate', False))
+    wifi._do_scan = lambda: (events.append('scan'), results.pop(0) if results else [])[1]
+
+    def start(ssid, password, networks=None):
+        events.append('start')
+        wifi._cached_networks = networks
+        wifi._cached_at = time.time()
+        return True
+    wifi.start_demo_hotspot = start
+    return wifi, events
+
+
+def _wait_scan(wifi):
+    deadline = time.time() + 10
+    while wifi.cached_scan()['scanning'] and time.time() < deadline:
+        time.sleep(0.02)
+    assert not wifi.cached_scan()['scanning']
+
+
+def test_scan_from_ap_keeps_result_and_stickiness():
+    home = [{'ssid': 'Home', 'signal': 80, 'security': 'WPA2', 'secured': True}]
+    wifi, events = _ap_manager([home])
+    assert wifi.rescan_from_ap_in_background(delay_s=0.2) is True
+    assert wifi.cached_scan()['scanning'] is True
+    assert events == []                                  # reply leaves before the AP drops
+    assert wifi.rescan_from_ap_in_background(delay_s=0) is False   # one at a time
+    _wait_scan(wifi)
+    assert events == ['stop', 'scan', 'start']           # one scan, AP rebuilt
+    got = wifi.cached_scan()
+    assert [n['ssid'] for n in got['networks']] == ['Home']
+    assert got['scanned_at'] > 100.0 and got['error'] is None
+    assert wifi.ap_deliberate is True                    # still the user's sticky AP
+    assert wifi.station_seen_recently()
+
+
+def test_scan_from_ap_empty_result_keeps_old_list():
+    with patch('services.network.wifi_manager.time.sleep', lambda s: None):
+        wifi, events = _ap_manager([[], []])
+        wifi.rescan_from_ap_in_background(delay_s=0)
+        _wait_scan(wifi)
+    assert events == ['stop', 'scan', 'scan', 'start']
+    got = wifi.cached_scan()
+    assert [n['ssid'] for n in got['networks']] == ['Old']
+    assert got['error'] == 'scan found no networks'
+
+
 if __name__ == "__main__":
     import tempfile
     import traceback

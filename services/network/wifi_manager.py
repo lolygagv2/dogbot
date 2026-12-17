@@ -62,6 +62,11 @@ class WiFiManager:
     def __init__(self, interface: str = None):
         self.interface = interface or self.DEFAULT_INTERFACE
         self._cached_networks = []  # Cache scan results before AP mode
+        self._cached_at: Optional[float] = None  # epoch of that scan
+        # Scan asked for from the AP (rescan_from_ap_in_background): the AP has
+        # to drop for it, so the phone that asked reads the result afterwards.
+        self._ap_scan_running = False
+        self._ap_scan_error: Optional[str] = None
         self._in_ap_mode = False
         self._wifi_driver: Optional[str] = None  # cached for netdev recovery
         # Serialize all wireless operations to prevent kernel driver deadlock
@@ -613,6 +618,77 @@ class WiFiManager:
             return self._cached_networks
         return self._do_scan()
 
+    def cached_scan(self) -> Dict:
+        """Last scan result held for AP mode, with its age and whether a
+        scan from the AP is running now. Never touches the interface."""
+        return {
+            'networks': list(self._cached_networks),
+            'scanned_at': self._cached_at,
+            'scanning': self._ap_scan_running,
+            'error': self._ap_scan_error,
+        }
+
+    def rescan_from_ap_in_background(self, delay_s: float = 1.0) -> bool:
+        """Fresh scan while hosting the AP: AP down, scan, the same AP back up.
+
+        The radio cannot scan while hostapd holds it, so the AP is gone for
+        about 15-20 s and the phone that asked loses its connection. The
+        result is therefore kept (cached_scan()) for the phone to read once it
+        is back, instead of being returned to a request that cannot survive.
+        Returns False if a scan is already running. delay_s lets the HTTP
+        reply that started this reach the phone before the AP drops.
+        """
+        with self._job_lock:
+            if self._ap_scan_running:
+                return False
+            self._ap_scan_running = True
+            self._ap_scan_error = None
+        threading.Thread(target=self._rescan_from_ap, args=(delay_s,),
+                         name="ApRescan", daemon=True).start()
+        return True
+
+    def _rescan_from_ap(self, delay_s: float) -> None:
+        try:
+            time.sleep(delay_s)
+            # One lock for the whole cycle: the WiFi monitor waits instead of
+            # seeing "no AP" halfway through and starting its own recovery.
+            with self._op_lock:
+                if not self.is_ap_mode():
+                    self._ap_scan_error = "hotspot was no longer running"
+                    return
+                deliberate = self.ap_deliberate   # _cleanup_ap() clears it
+                previous = list(self._cached_networks)
+                logger.info("[LOCAL] WiFi scan from AP mode: AP down, scan, AP back up")
+                self.stop_hotspot()
+                networks = self._do_scan()
+                if not networks:
+                    time.sleep(2)             # NM had only just taken the radio back
+                    networks = self._do_scan()
+                if not networks:
+                    self._ap_scan_error = "scan found no networks"
+                    networks = previous       # an old list beats an empty one
+                ssid = self.get_ap_ssid()
+                ok = self.start_demo_hotspot(ssid=ssid, password=self.AP_PASSWORD,
+                                             networks=networks)
+                if not ok:
+                    logger.warning("[LOCAL] AP did not come back after scan, retrying once")
+                    ok = self.start_demo_hotspot(ssid=ssid, password=self.AP_PASSWORD,
+                                                 networks=networks)
+                if ok:
+                    self.ap_deliberate = deliberate
+                    # A phone was on the AP a moment ago and is coming back for
+                    # the list: hold the AP for the usual station grace period.
+                    self.last_station_seen = time.monotonic()
+                    logger.info(f"[LOCAL] AP back up after scan ({len(networks)} networks)")
+                else:
+                    self._ap_scan_error = "hotspot failed to restart after the scan"
+                    logger.error("[LOCAL] AP failed to restart after scan")
+        except Exception as e:
+            self._ap_scan_error = str(e)
+            logger.error(f"[LOCAL] Scan from AP mode failed: {e}")
+        finally:
+            self._ap_scan_running = False
+
     def _do_scan(self) -> List[Dict]:
         """Actually perform WiFi scan via nmcli"""
         networks = []
@@ -872,7 +948,8 @@ class WiFiManager:
             "rsn_pairwise=CCMP\n"
         )
 
-    def start_demo_hotspot(self, ssid: str, password: str) -> bool:
+    def start_demo_hotspot(self, ssid: str, password: str,
+                           networks: Optional[List[Dict]] = None) -> bool:
         """Start a clean WiFi AP for direct robot control (no captive portal, no DNS hijack).
 
         ssid/password are required on purpose: callers must pass
@@ -887,9 +964,13 @@ class WiFiManager:
         with self._op_lock:
             logger.info(f"[LOCAL] Starting demo hotspot: {ssid}")
 
-            # Cache scan results before taking over the interface
-            logger.info("Caching WiFi scan results before demo AP mode...")
-            self._cached_networks = self._do_scan()
+            # Cache scan results before taking over the interface (a caller
+            # that has just scanned passes its list in `networks` instead).
+            if networks is None:
+                logger.info("Caching WiFi scan results before demo AP mode...")
+                networks = self._do_scan()
+            self._cached_networks = networks
+            self._cached_at = time.time()
             logger.info(f"Cached {len(self._cached_networks)} networks")
 
             # Recover the interface if a prior AP attempt tore it down, then
@@ -982,6 +1063,7 @@ dhcp-range=192.168.4.10,192.168.4.50,255.255.255.0,24h
             # (can't scan while in AP mode)
             logger.info("Caching WiFi scan results before AP mode...")
             self._cached_networks = self._do_scan()
+            self._cached_at = time.time()
             logger.info(f"Cached {len(self._cached_networks)} networks")
 
             # Recover the interface if a prior AP attempt tore it down, then

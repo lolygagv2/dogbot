@@ -4456,32 +4456,42 @@ async def system_shutdown():
 
 
 @app.get("/system/wifi/scan")
-async def wifi_scan():
+async def wifi_scan(cached: bool = False):
     """Scan for available WiFi networks.
 
-    In AP mode: briefly stops the AP, scans, then restarts it.
-    This causes a ~5s interruption for connected clients.
-    The app should warn the user before calling this in AP mode.
+    On WiFi: scans and returns the list.
+
+    On the robot's own hotspot the radio cannot scan while it hosts the AP,
+    so a scan drops the hotspot for about 15-20 s. The caller cannot stay
+    connected through that, so this returns at once with `scanning: true` and
+    the last known list, and the scan runs in the background. Read the result
+    with `?cached=1` (never drops the hotspot) once back on the hotspot: it is
+    ready when `scanning` is false and `scanned_at` has changed.
     """
     try:
         from services.network.wifi_manager import get_wifi_manager
 
         wifi = get_wifi_manager()
-        in_ap = wifi.is_ap_mode()
+        in_ap = await asyncio.to_thread(wifi.is_ap_mode)
+        state = wifi.cached_scan()
 
-        if in_ap:
-            # Stop AP → scan → restart AP
-            logger.info("[LOCAL] WiFi scan requested in AP mode — cycling interface")
-            wifi.stop_hotspot()
-            time.sleep(1)
-            networks = wifi._do_scan()
-            wifi.start_demo_hotspot(ssid=wifi.get_ap_ssid(),
-                                    password=wifi.AP_PASSWORD)
+        if in_ap or state['scanning']:
+            if not cached and not state['scanning']:
+                wifi.rescan_from_ap_in_background()
+                state = wifi.cached_scan()
+            networks = state['networks']
+        elif cached and state['scanned_at']:
+            networks = state['networks']
         else:
-            networks = wifi.scan_networks()
+            networks = await asyncio.to_thread(wifi.scan_networks)
+            state = {'scanned_at': time.time(), 'scanning': False, 'error': None}
 
         return {
             "success": True,
+            "mode": "ap" if (in_ap or state['scanning']) else "wifi",
+            "scanning": state['scanning'],
+            "scanned_at": state['scanned_at'],
+            "scan_error": state['error'],
             "networks": [
                 {
                     "ssid": n["ssid"],
