@@ -406,7 +406,14 @@ class RelayClient:
                         'timestamp': int(time.time())
                     })
                     self.logger.debug("Heartbeat sent")
-                self._status_watchdog()
+                # Off the event loop: the fallback builds a status row, and if
+                # anything in that blocks it must not stop heartbeats, sends
+                # and receives (2026-12-17: it did, for 93 minutes). One at a
+                # time, so a stuck run does not pile up threads.
+                wd = getattr(self, '_status_wd_future', None)
+                if wd is None or wd.done():
+                    self._status_wd_future = asyncio.get_running_loop().run_in_executor(
+                        None, self._status_watchdog)
             except asyncio.CancelledError:
                 break
             except Exception as e:

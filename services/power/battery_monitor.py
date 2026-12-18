@@ -61,6 +61,14 @@ class BatteryMonitorService:
     SAMPLES_PER_READ = 8
     EMA_ALPHA = 0.3
 
+    # A burst normally takes ~64 ms. The ADS1115 driver has no timeout of its
+    # own (it polls "conversion complete" forever, and the I2C ioctl can block),
+    # so the burst runs on a helper thread and the caller waits this long at
+    # most. 2026-12-17: one read that never returned froze relay status and the
+    # relay heartbeat for 93 minutes.
+    READ_TIMEOUT_S = 2.0
+    STALL_LOG_PERIOD_S = 60.0
+
     def __init__(self):
         self.logger = logging.getLogger('BatteryMonitor')
         self.bus = get_bus()
@@ -95,6 +103,13 @@ class BatteryMonitorService:
         self.percentage = 0
         self.adc_voltage = 0.0
         self.last_update = 0.0
+
+        # ADC access: one reader at a time, and never an unbounded wait.
+        self._read_lock = threading.Lock()
+        self._adc_worker = None          # helper thread of the read in flight
+        self.adc_stalled = False         # True while a read has not returned
+        self._stall_since = 0.0
+        self._stall_logged_t = 0.0
 
         # Smoothed-voltage state (EMA across reads). Seeded by the first read.
         self._smoothed_voltage = 0.0
@@ -152,9 +167,15 @@ class BatteryMonitorService:
         if not self.initialized and not self.channel:
             return 0.0
 
+        # One reader at a time. A second caller gets the last known value
+        # instead of queueing behind a read that may be stuck.
+        if not self._read_lock.acquire(blocking=False):
+            return self.voltage
         try:
             # Burst-sample then median (8 reads ~= 64ms at 128 SPS default)
-            samples = [self.channel.voltage for _ in range(self.SAMPLES_PER_READ)]
+            samples = self._burst_sample()
+            if samples is None:
+                return self.voltage  # read timed out; keep last known value
             samples.sort()
             n = len(samples)
             mid = n // 2
@@ -184,6 +205,67 @@ class BatteryMonitorService:
         except Exception as e:
             self.logger.error(f"Battery read error: {e}")
             return self.voltage  # Return last known value
+        finally:
+            self._read_lock.release()
+
+    def _burst_sample(self) -> Optional[list]:
+        """SAMPLES_PER_READ ADC samples, or None if the ADC did not answer
+        within READ_TIMEOUT_S. Caller holds _read_lock.
+
+        A blocked I2C call cannot be interrupted from Python, so the burst
+        runs on a daemon helper thread. While that thread is still stuck no
+        new read is started (it holds the bus), and adc_stalled stays True;
+        when it finally returns, the next call reads normally again.
+        """
+        now = time.time()
+        worker = self._adc_worker
+        if worker is not None and worker.is_alive():
+            self._note_stall(now)
+            return None
+
+        box: Dict[str, Any] = {}
+
+        def _run():
+            try:
+                box['samples'] = [self.channel.voltage for _ in range(self.SAMPLES_PER_READ)]
+            except Exception as e:
+                box['error'] = e
+
+        worker = threading.Thread(target=_run, daemon=True, name="BatteryADCRead")
+        self._adc_worker = worker
+        worker.start()
+        worker.join(self.READ_TIMEOUT_S)
+        if worker.is_alive():
+            self._note_stall(now)
+            return None
+
+        if self.adc_stalled:
+            self.logger.warning(f"Battery ADC answering again after {now - self._stall_since:.0f}s stall")
+            self.adc_stalled = False
+        if 'error' in box:
+            raise box['error']
+        return box['samples']
+
+    def _note_stall(self, now: float) -> None:
+        if not self.adc_stalled:
+            self.adc_stalled = True
+            self._stall_since = now
+            self._stall_logged_t = 0.0
+        if now - self._stall_logged_t >= self.STALL_LOG_PERIOD_S:
+            self._stall_logged_t = now
+            self.logger.error(
+                f"Battery ADC read has not returned for {now - self._stall_since + self.READ_TIMEOUT_S:.0f}s "
+                f"(I2C 0x{self.I2C_ADDRESS:02x}); reporting last known {self.voltage:.2f}V ({self.percentage}%)")
+
+    def _fresh_if_unmonitored(self) -> None:
+        """Getters never touch the ADC while the monitor thread is running:
+        it refreshes the values every update_interval, and a caller (relay
+        status, HTTP handler) must not be able to block on hardware. Without
+        the monitor thread, do one bounded read if the value is old."""
+        if self.running:
+            return
+        if time.time() - self.last_update > self.update_interval:
+            self._read_voltage()
 
     @classmethod
     def voltage_to_percentage(cls, voltage: float) -> int:
@@ -404,19 +486,18 @@ class BatteryMonitorService:
             self.monitor_thread.join(timeout=2.0)
 
     def get_voltage(self) -> float:
-        """Get current battery voltage (triggers fresh read)"""
-        return self._read_voltage()
+        """Get current battery voltage (last monitor reading, <= update_interval old)"""
+        self._fresh_if_unmonitored()
+        return self.voltage
 
     def get_percentage(self) -> int:
-        """Get current battery percentage"""
-        if time.time() - self.last_update > self.update_interval:
-            self._read_voltage()
+        """Get current battery percentage (last monitor reading)"""
+        self._fresh_if_unmonitored()
         return self.percentage
 
     def get_status(self) -> Dict[str, Any]:
         """Get full battery status"""
-        if time.time() - self.last_update > self.update_interval:
-            self._read_voltage()
+        self._fresh_if_unmonitored()
 
         # Determine status string
         if self.voltage <= self.VOLTAGE_CRITICAL:
