@@ -1160,9 +1160,21 @@ class ToolDispatcher:
         return out
 
     def _tool_play_sound(self, args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
-        """{url} (relay asset, e.g. agent TTS: kind="tts") or {sound_id}."""
+        """{url} (relay asset, e.g. agent TTS: kind="tts") or {sound_id}.
+        listen_after {conversation_id, seconds, turns_left} (relay brief
+        2026-12-26): once the clip has played, open the mic for a spoken
+        reply (services/media/agent_conversation.py). The result is still
+        returned right away; without listen_after the mic is never opened."""
         from services.media.usb_audio import get_usb_audio_service
         audio = get_usb_audio_service()
+        # Any new clip ends a conversation that is listening.
+        try:
+            from services.media.agent_conversation import peek_agent_conversation
+            _conv = peek_agent_conversation()
+            if _conv is not None:
+                _conv.clip_starting()
+        except Exception as e:
+            logger.debug(f"[TOOL] conversation cancel: {e}")
         url, sound_id = args.get('url'), args.get('sound_id')
         # Default: enqueue and return (the PTT queue / pygame play in the
         # background). agent_utterance passes wait=True explicitly.
@@ -1208,8 +1220,11 @@ class ToolDispatcher:
                 time.sleep(0.5)
                 while (ptt.is_playing() or audio.is_busy()) and time.time() < deadline and not cancel.is_set():
                     time.sleep(0.1)
-            return {'ok': True, 'played': 'url', 'bytes': len(data), 'kind': args.get('kind'),
-                    'queued': not wait}
+            out = {'ok': True, 'played': 'url', 'bytes': len(data), 'kind': args.get('kind'),
+                   'queued': not wait}
+            if self._start_listen_after(args):
+                out['listen_after'] = True
+            return out
         if sound_id:
             from services.media.sound_registry import get_sound_registry
             path = get_sound_registry().resolve(sound_id)
@@ -1224,8 +1239,24 @@ class ToolDispatcher:
                 return _err('play_failed', str(res.get('error')))
             if wait:
                 audio.wait_for_completion(30.0)
-            return {'ok': True, 'played': 'sound_id', 'sound_id': sound_id, 'path': path, 'queued': not wait}
+            out = {'ok': True, 'played': 'sound_id', 'sound_id': sound_id, 'path': path, 'queued': not wait}
+            if self._start_listen_after(args):
+                out['listen_after'] = True
+            return out
         return _err('bad_request', 'play_sound needs url or sound_id')
+
+    def _start_listen_after(self, args: Dict[str, Any]) -> bool:
+        """Start the listen-and-reply turn for a clip that carries
+        listen_after. Never blocks and never fails the play_sound."""
+        listen_after = args.get('listen_after')
+        if not isinstance(listen_after, dict) or self._relay is None:
+            return False
+        try:
+            from services.media.agent_conversation import get_agent_conversation
+            return get_agent_conversation(self._relay).begin(listen_after)
+        except Exception as e:
+            logger.warning(f"[TOOL] listen_after not started: {e}")
+            return False
 
     @staticmethod
     def _tool_start_mission(args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:

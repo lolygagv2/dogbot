@@ -464,3 +464,5 @@ curl -X POST http://localhost:8000/audio/play/file \
 - `services/perception/sound_alerts.py` — continuous dog-sound listener -> relay `sound_alert` (2026-12-26): own PipeWire capture (`parec`), runs in idle / silent_guardian / coach / mission, gated by the relay setting `auto_checks` (per dog, `remote_settings.get_auto_checks`); started by `main_treatbot.py`
 - `ai/dog_sound_mapper.py` — YAMNet scores + pitch/duration features -> whine / whimper / howl / yelp / growl (bark is excluded)
 - `tests/audio/test_sound_alerts.py`
+- `services/media/agent_conversation.py` — `play_sound` with `listen_after`: beep, listening light, voice-detected recording (memory only), POST `/agent/utterance`, reply, repeat (2026-12-26); started from `tool_dispatcher._tool_play_sound`
+- `tests/media/test_agent_conversation.py`
