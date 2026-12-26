@@ -115,7 +115,9 @@ class PanTiltService:
         self.pending_tilt = None  # Target tilt from API (smoothed towards)
 
         # Scan pattern (relative to calibrated center of 110)
-        self.scan_positions = [
+        # (Named scan_pattern, not scan_positions: an attribute of that name
+        # hid the scan_positions() method and broke every scan_for_dogs.)
+        self.scan_pattern = [
             (70, 90),   # right (lower pan = right)
             (110, 90),  # center
             (150, 90),  # left (higher pan = left)

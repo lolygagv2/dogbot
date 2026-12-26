@@ -68,6 +68,13 @@ class SilentGuardianMode:
     Level 3: Calming music mode
     """
 
+    # True only while play_file() is being called for a calming track, so the
+    # music event that fires inside that call is attributed to Silent Guardian.
+    calming_track_starting = False
+    # Did a calming track really start (or keep playing) for the current
+    # intervention? Reset by _start_intervention; goes into every outcome.
+    intervention_music_started = False
+
     def __init__(self, config_path: str = None):
         """Initialize Silent Guardian mode"""
         self.bus = get_bus()
@@ -108,6 +115,8 @@ class SilentGuardianMode:
         self.current_escalation_level = 1
         self.quiet_periods_achieved = 0  # For Level 3 (need 2 periods)
         self.calming_music_playing = False
+        self.calming_track_starting = False
+        self.intervention_music_started = False
         self.calming_music_index = 0  # Current index in calming music playlist
         self.last_intervention_time = 0.0  # For escalation reset
 
@@ -772,6 +781,7 @@ class SilentGuardianMode:
             self.bark_during_intervention = False
             self.intervention_dog_id = dog_id
             self.intervention_dog_name = dog_name
+            self.intervention_music_started = False
             self.quiet_start_time = 0.0
             self.quiet_periods_achieved = 0
 
@@ -952,6 +962,7 @@ class SilentGuardianMode:
                 dog_name=self.intervention_dog_name,
                 quiet_achieved=False,
                 treat_given=False,
+                music_played=self.intervention_music_started,
             )
             return
 
@@ -1276,7 +1287,11 @@ class SilentGuardianMode:
             return None
 
     def _play_random_calming_track(self) -> bool:
-        """Play one random calming track (never the same track back-to-back)."""
+        """Play one random calming track (never the same track back-to-back).
+        True only when the audio service reports the track started."""
+        if not self.audio:
+            logger.warning("Calming music: no audio service")
+            return False
         playlist, base = self._get_calming_playlist()
         candidates = [t for t in playlist if t != self.calming_last_track] or list(playlist)
         random.shuffle(candidates)
@@ -1285,19 +1300,47 @@ class SilentGuardianMode:
             if not os.path.exists(full_path):
                 logger.warning(f"Calming track missing, skipping: {full_path}")
                 continue
-            if self.audio:
-                self.audio.play_file(full_path, loop=False)
-                self.calming_last_track = track
-                self.calming_track_started_at = time.time()
-                logger.info(f"Calming music: {os.path.basename(track)}")
-                return True
+            self.calming_track_starting = True
+            try:
+                result = self.audio.play_file(full_path, loop=False)
+            except Exception as e:
+                result = {'success': False, 'error': str(e)}
+            finally:
+                self.calming_track_starting = False
+            if not (isinstance(result, dict) and result.get('success')):
+                err = result.get('error') if isinstance(result, dict) else result
+                logger.warning(f"Calming track did not start, trying the next: "
+                               f"{os.path.basename(track)}: {err}")
+                continue
+            self.calming_last_track = track
+            self.calming_track_started_at = time.time()
+            if self.fsm_state == SGState.INTERVENTION:
+                self.intervention_music_started = True
+            logger.info(f"Calming music: {os.path.basename(track)}")
+            return True
         logger.warning("No playable calming music track found")
         return False
+
+    def _restore_music_volume(self) -> None:
+        """Put back the volume the music plan replaced, once."""
+        prev = getattr(self, '_music_prev_volume', None)
+        self._music_prev_volume = None
+        if prev is None:
+            return
+        try:
+            from services.media.volume_manager import get_volume_manager
+            get_volume_manager().set_volume(int(prev))
+        except Exception as e:
+            logger.debug(f"music_plan volume not restored: {e}")
 
     def _start_calming_music(self):
         """Start calming music (random track; chaining handled by _tick_calming_music)"""
         if self.calming_music_playing:
+            # Already on (an earlier intervention or the panic routine).
+            if self.fsm_state == SGState.INTERVENTION:
+                self.intervention_music_started = True
             return
+        started = False
         try:
             plan = self._music_plan() or {}
             self._music_plan_started_at = time.time()
@@ -1311,10 +1354,16 @@ class SilentGuardianMode:
                     vm.set_volume(int(plan['volume']))
                 except Exception as e:
                     logger.debug(f"music_plan volume not applied: {e}")
-            if self._play_random_calming_track():
+            started = self._play_random_calming_track()
+            if started:
                 self.calming_music_playing = True
         except Exception as e:
             logger.error(f"Failed to start calming music: {e}")
+        if not started:
+            # _stop_calming_music returns early when nothing is playing, so
+            # the speaker would stay at the music-plan volume.
+            logger.warning("Calming music did not start")
+            self._restore_music_volume()
 
     def _tick_calming_music(self, now: float):
         """Chain to the next random track when the current one ends.
@@ -1346,15 +1395,18 @@ class SilentGuardianMode:
             max_songs = self.config.get('panic', {}).get('calming_routine_songs', 3)
             if self.panic_songs_played >= max_songs:
                 self.calming_music_playing = False
+                self._restore_music_volume()
                 logger.info(f"Panic calming routine complete ({max_songs} songs)")
                 return
             if self._play_random_calming_track():
                 self.panic_songs_played += 1
             else:
                 self.calming_music_playing = False
+                self._restore_music_volume()
         else:
             if not self._play_random_calming_track():
                 self.calming_music_playing = False
+                self._restore_music_volume()
 
     def _stop_calming_music(self):
         """Stop calming music"""
@@ -1947,7 +1999,7 @@ class SilentGuardianMode:
                 dog_name=self.intervention_dog_name,
                 quiet_achieved=True,
                 treat_given=False,  # Session treat cap reached
-                music_played=(self.current_escalation_level == 4),
+                music_played=self.intervention_music_started,
             )
             self._log_quiet_attempt(success=True, reward_dispensed=0, dispense_id=None)
             return
@@ -1972,7 +2024,7 @@ class SilentGuardianMode:
                 dog_name=self.intervention_dog_name,
                 quiet_achieved=True,
                 treat_given=False,  # No treat during cooldown
-                music_played=(self.current_escalation_level == 4),
+                music_played=self.intervention_music_started,
             )
             self._log_quiet_attempt(success=True, reward_dispensed=0, dispense_id=None)
             return
@@ -2019,7 +2071,7 @@ class SilentGuardianMode:
                     dog_name=self.intervention_dog_name,
                     quiet_achieved=True,
                     treat_given=False,
-                    music_played=(self.current_escalation_level == 4),
+                    music_played=self.intervention_music_started,
                     dispense_id=dispense_id,
                 )
                 self._log_quiet_attempt(success=True, reward_dispensed=0,
@@ -2048,7 +2100,7 @@ class SilentGuardianMode:
             dog_name=self.intervention_dog_name,
             quiet_achieved=True,
             treat_given=True,
-            music_played=(self.current_escalation_level == 4),
+            music_played=self.intervention_music_started,
             dispense_id=getattr(self.dispenser, 'last_wimz_dispense_id', None)
             if self.dispenser else None,
         )

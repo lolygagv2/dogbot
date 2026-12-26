@@ -42,6 +42,8 @@ from typing import Any, Deque, Dict, Optional, Tuple
 
 from core.bus import get_bus, publish_system_event
 
+_VOICE_BASE = '/home/morgan/dogbot/VOICEMP3'
+
 logger = logging.getLogger('BehaviorEvents')
 
 CONFIG: Dict[str, Any] = {
@@ -165,6 +167,9 @@ class BehaviorEventService:
         self._music_start: Optional[float] = None
         self._music_track: Optional[str] = None
         self._music_class: str = 'other'
+        self._music_trigger: str = 'manual'
+        self._music_wire_track: Optional[str] = None
+        self._music_plan_owned: bool = False
         self._music_owner_hint_until: float = 0.0
 
         # missions
@@ -355,14 +360,69 @@ class BehaviorEventService:
         track = data.get('track')
         with self._lock:
             if playing and self._music_start is None:
-                self._music_start, self._music_track = now, track
-                self._music_class = self._classify_track(track, now)
+                self._open_music(track, now)
             elif playing and self._music_start is not None and track and track != self._music_track:
                 self._close_music(now)
-                self._music_start, self._music_track = now, track
-                self._music_class = self._classify_track(track, now)
+                self._open_music(track, now)
             elif not playing and self._music_start is not None:
                 self._close_music(now)
+
+    def _open_music(self, track: Optional[str], now: float) -> None:
+        """Playback opened: relay row music {action: "start", track, trigger}."""
+        self._music_start, self._music_track = now, track
+        self._music_class = self._classify_track(track, now)
+        self._music_trigger = self._music_trigger_now()
+        self._music_wire_track = self._wire_track(track)
+        # A music_plan trigger owns this playback and sends its own start/stop
+        # rows; a second pair would double the day's music time. Decided once,
+        # here, so the start and the stop row are always skipped together.
+        self._music_plan_owned = self._music_plan_session_active()
+        if self._music_plan_owned:
+            return
+        self.emitter.emit('music', {'action': 'start', 'track': self._music_wire_track,
+                                    'trigger': self._music_trigger,
+                                    'track_class': self._music_class})
+
+    @staticmethod
+    def _music_plan_session_active() -> bool:
+        try:
+            from services.cloud.music_triggers import get_music_triggers
+            return bool(get_music_triggers().session_active())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _music_trigger_now() -> str:
+        """silent_guardian while Silent Guardian's calming music is playing (or
+        its track is being started right now), otherwise manual."""
+        try:
+            from modes.silent_guardian import get_silent_guardian_mode
+            sg = get_silent_guardian_mode()
+            if getattr(sg, 'calming_music_playing', False) or getattr(sg, 'calming_track_starting', False):
+                return 'silent_guardian'
+        except Exception:
+            pass
+        return 'manual'
+
+    @staticmethod
+    def _wire_track(track: Optional[str]) -> Optional[str]:
+        """The relay asks for a song sound_id: the registry id when the file
+        maps to one, otherwise the file name without its folder."""
+        if not track:
+            return track
+        track = str(track)
+        try:
+            from services.media.sound_registry import get_sound_registry
+            reg = get_sound_registry()
+            rel = track.lstrip('/')
+            for cand in (track, os.path.join(_VOICE_BASE, 'songs', rel), os.path.join(_VOICE_BASE, rel)):
+                if os.path.isabs(cand):
+                    sid = reg.id_for_path(cand)
+                    if sid:
+                        return sid
+        except Exception:
+            pass
+        return os.path.basename(track) or track
 
     def note_owner_play(self) -> None:
         """Called by app/WS play commands so the next music start is 'owner'."""
@@ -373,7 +433,7 @@ class BehaviorEventService:
         try:
             from modes.silent_guardian import get_silent_guardian_mode
             sg = get_silent_guardian_mode()
-            if getattr(sg, 'calming_music_playing', False):
+            if getattr(sg, 'calming_music_playing', False) or getattr(sg, 'calming_track_starting', False):
                 return 'calming'
             playlist, _ = sg._get_calming_playlist()
             if track and any(str(track).endswith(str(t).split('/')[-1]) for t in playlist):
@@ -385,21 +445,16 @@ class BehaviorEventService:
         return 'other'
 
     def _close_music(self, now: float) -> None:
+        """Playback closed: relay row music {action: "stop", ..., duration_s}."""
         if self._music_start is None:
             return
-        try:
-            from services.cloud.music_triggers import get_music_triggers
-            if get_music_triggers().session_active():
-                # A music_plan trigger owns this playback and sends its own
-                # music start/stop events; a second row would double the day's music time.
-                self._music_start = None
-                return
-        except Exception:
-            pass
-        data = {'start': _iso(self._music_start), 'end': _iso(now),
-                'track_class': self._music_class, 'track': self._music_track}
-        self._music_start = None
-        self.emitter.emit('music', data)
+        start, self._music_start = self._music_start, None
+        if self._music_plan_owned:
+            return
+        self.emitter.emit('music', {'action': 'stop', 'track': self._music_wire_track,
+                                    'trigger': self._music_trigger,
+                                    'duration_s': round(max(0.0, now - start), 1),
+                                    'track_class': self._music_class})
 
     # ------------------------------------------------------------- bus: system
 
@@ -682,9 +737,23 @@ class BehaviorEventService:
                          'dog_id': data.get('dog_id'), 'dog_name': data.get('dog_name'),
                          'episode_id': self.current_episode_id()}
 
+    # Silent Guardian announces one intervention start twice, back to back:
+    # sg_intervention_record {phase: triggered}, then sg_escalation.
+    IV_SAME_START_S = 2.0
+
     def on_sg_escalation(self, data: Dict[str, Any], now: float) -> None:
         with self._lock:
-            if self._iv_open is not None:
+            iv = self._iv_open
+            if iv is not None:
+                same_dog = (data.get('dog_id') or None) == (iv.get('dog_id') or None)
+                if same_dog and 0 <= now - iv['time'] <= self.IV_SAME_START_S:
+                    # The same intervention: fill it in, do not close it.
+                    if data.get('escalation_level'):
+                        iv['level'] = int(data['escalation_level'])
+                    if data.get('dog_name') and not iv.get('dog_name'):
+                        iv['dog_name'] = data['dog_name']
+                    return
+                # An earlier intervention never got its outcome.
                 self._emit_intervention(now, quiet=False, treat_given=False, music_played=False)
             self._open_iv(data, now)
 
@@ -705,14 +774,17 @@ class BehaviorEventService:
     @staticmethod
     def intervention_kind(level: int, treat_given: bool, music_played: bool) -> str:
         """SG levels: 1 = quiet/no sound cue, 2 = voice cue, 3 = movement toward
-        the dog (approach), 4 = calming music; a treat on quiet = treat."""
+        the dog (approach), 4 = quiet voice cue + calming music; a treat on
+        quiet = treat. music only when a calming track really started; a
+        level-4 intervention whose music never started is the voice cue it
+        did give."""
         if treat_given:
             return 'treat'
-        if music_played or level >= 4:
+        if music_played:
             return 'music'
         if level == 3:
             return 'approach'
-        if level == 2:
+        if level == 2 or level >= 4:
             return 'voice'
         return 'sound'
 
@@ -730,6 +802,7 @@ class BehaviorEventService:
             'kind': self.intervention_kind(level, treat_given, music_played),
             'episode_id': iv.get('episode_id'),
             'result': 'quiet' if quiet else 'no_quiet',
+            'music_played': bool(music_played), 'treat_given': bool(treat_given),
         }, dog_id=iv.get('dog_id'), dog_name=iv.get('dog_name'))
 
     def on_mission_end(self, subtype: str, data: Dict[str, Any], now: float) -> None:

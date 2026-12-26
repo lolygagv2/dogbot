@@ -437,14 +437,32 @@ class USBAudioService:
             self.logger.error(f"Audio resume error: {e}")
             return {"success": False, "error": str(e)}
 
+    def _sync_music_ended(self) -> bool:
+        """Clear the music flag when the track ended by itself and say so.
+
+        Without the 'stopped' event a later stop() sees the flag already
+        cleared and sends nothing, which left the relay's music event open
+        until the next play. Called from get_status() and, once a second,
+        from the loop watcher. Returns True when it reported an end."""
+        if not (self._music_playing and self.initialized) or self._loading:
+            return False
+        with self._lock:
+            # Same start-up grace as the loop watcher: play() takes a moment
+            # before get_busy() reports True.
+            if (not self._music_playing or self._loading
+                    or time.time() - self._last_play_time < 2.0
+                    or pygame.mixer.music.get_busy()):
+                return False
+            self._music_playing = False
+            self._is_looping = False
+        self._send_audio_event('stopped', self._playlist_track)
+        return True
+
     def get_status(self) -> Dict[str, Any]:
         """Get audio system status with current track info"""
         # Sync music player state with pygame's actual state
         # (detects when music finishes naturally)
-        if self._music_playing and self.initialized:
-            if not pygame.mixer.music.get_busy():
-                self._music_playing = False
-                self._is_looping = False
+        self._sync_music_ended()
 
         return {
             "success": True,
@@ -652,7 +670,10 @@ class USBAudioService:
         while True:
             time.sleep(1.0)
             try:
-                if self._loop_mode == 'off' or not self._music_playing:
+                if not self._music_playing:
+                    continue
+                if self._loop_mode == 'off':
+                    self._sync_music_ended()      # report a natural end
                     continue
                 if self._loading or not self.initialized:
                     continue
@@ -665,6 +686,7 @@ class USBAudioService:
                 try:
                     from core.state import get_state, SystemMode
                     if get_state().get_mode() == SystemMode.SILENT_GUARDIAN:
+                        self._sync_music_ended()
                         continue
                 except Exception:
                     pass

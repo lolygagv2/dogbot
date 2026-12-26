@@ -469,6 +469,7 @@ class ToolDispatcher:
             result = _err('timeout', f"{name} exceeded {spec.timeout_s:.0f}s", result='timeout')
             err = result['error']['message']
         except Exception as e:
+            logger.exception(f"[TOOL] name={name} command_id={call_id} raised")
             result = _err('exception', str(e))
             err = str(e)
         self._finish(name, call_id, args, t0, result, err, reply)

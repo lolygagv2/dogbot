@@ -6170,10 +6170,21 @@ async def tools_call(name: str, request: Request):
 
 @app.get("/events/outbox")
 async def events_outbox_status():
-    """Durable relay outbox counters (pending / sent retained)."""
+    """Durable relay outbox counters (pending / sent retained) and the rows
+    the relay rejected since start, per event type, with the latest reason."""
     try:
         from services.cloud.relay_outbox import get_relay_outbox
-        return get_relay_outbox().stats()
+        out = dict(get_relay_outbox().stats())
+        try:
+            from services.cloud import relay_client as rc_mod
+            rc = rc_mod._relay_client
+            if rc is not None:
+                st = rc.get_status()
+                out['rejected'] = st.get('events_rejected', {})
+                out['rejected_last'] = st.get('events_rejected_last')
+        except Exception:
+            pass
+        return out
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

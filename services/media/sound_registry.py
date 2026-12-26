@@ -187,6 +187,15 @@ class SoundRegistry:
                 return str(ov)
             return self._factory[sound_id]
 
+    def id_for_path(self, abs_path: str) -> Optional[str]:
+        """The sound id a factory file belongs to, or None. Never raises."""
+        try:
+            real = os.path.realpath(abs_path)
+            with self._lock:
+                return self._by_realpath.get(real)
+        except Exception:
+            return None
+
     def resolve_for_path(self, abs_path: str) -> str:
         """Audio hot path: map a factory file path to its override if one exists.
         Never raises; returns abs_path unchanged when not a known factory file."""

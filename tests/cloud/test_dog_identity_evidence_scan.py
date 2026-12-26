@@ -204,6 +204,33 @@ def test_c1_c2_scan_sweeps_left_to_right_returns_home_and_sends_only_crops():
     assert out2['ok'] and out2['detections'] == [] and rc2.frames == [] and rc2.uploads == []
 
 
+def test_no_attribute_set_in_init_hides_a_method():
+    """tb5, 2026-12-24: __init__ set self.scan_positions (a list), which hid
+    the scan_positions() method: every scan_for_dogs failed with "'list'
+    object is not callable". The fakes here skip __init__, so check the source."""
+    import inspect
+    import re
+    from services.motion.pan_tilt import PanTiltService
+    assigned = set(re.findall(r'self\.(\w+)\s*=[^=]', inspect.getsource(PanTiltService.__init__)))
+    methods = {n for n, v in vars(PanTiltService).items() if callable(v)}
+    assert not (assigned & methods), f"__init__ overwrites methods: {assigned & methods}"
+
+
+def test_a_scan_that_raises_does_not_start_the_30_s_clock():
+    ds._last_scan_start = 0.0
+    g, det, rc = FakeGimbal(), FakeDetector(), FakeRelay()
+
+    def boom(*a, **kw):
+        raise TypeError("'list' object is not callable")
+    g.pt.scan_sweep = boom
+    try:
+        ds.run_scan(time.monotonic(), ELSA, 'c-x', pantilt=g.pt, detector=det, rc=rc)
+        raise AssertionError('run_scan swallowed the exception')
+    except TypeError:
+        pass
+    assert ds._last_scan_start == 0.0 and not ds.rate_limited()
+
+
 def test_scan_caps_at_12_and_stops_at_the_time_limit_but_still_returns_home():
     found = [{'frame_index': i % 7, 'x': (i * 37 % 100) / 100, 'conf': round(0.4 + i * 0.01, 2)} for i in range(20)]
     kept = ds.order_and_number(found)

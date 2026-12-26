@@ -167,6 +167,9 @@ class RelayClient:
         self._outbox_fail_logged_at: Optional[float] = None
         self._outbox_held_logged_at = 0.0
         self._outbox_last_status: Optional[int] = None
+        # Per-row rejections since start: {event type: count}, and the latest one.
+        self._outbox_rejected_counts: Dict[str, int] = {}
+        self._outbox_last_rejection: Optional[dict] = None
 
         self.logger.info(f"RelayClient initialized (enabled={config.enabled})")
 
@@ -2179,6 +2182,8 @@ class RelayClient:
                             # Only a per-row "rejected" verdict removes a row.
                             await loop.run_in_executor(None, outbox.mark_attempt, dropped)
                             await loop.run_in_executor(None, outbox.mark_sent, dropped)
+                            self._note_rejections([(ev, rejected_ids.get(ev['event_id']))
+                                                   for seq, ev in wire if seq in dropped])
                             self.logger.warning(f"[OUTBOX] relay rejected {len(dropped)} row(s) "
                                                 f"per-row; dropped")
                         if held:
@@ -2282,8 +2287,33 @@ class RelayClient:
                 out.add(x)
         return out
 
+    @staticmethod
+    def _reject_reasons(val) -> dict:
+        """The relay's per-row "rejected" list -> {event_id: reason or None}."""
+        out = {}
+        for x in (val or []):
+            reason = None
+            if isinstance(x, dict):
+                reason = x.get('reason') or x.get('error') or x.get('detail') or x.get('message')
+                x = x.get('event_id') or x.get('id')
+            if x:
+                out[x] = str(reason)[:300] if reason else None
+        return out
+
+    def _note_rejections(self, rows: list) -> None:
+        """One WARNING per rejected row (type + the relay's reason) and a
+        running count per type for get_status(). `rows` = (wire event, reason)."""
+        for ev, reason in rows:
+            etype = str(ev.get('type') or 'unknown')
+            self._outbox_rejected_counts[etype] = self._outbox_rejected_counts.get(etype, 0) + 1
+            self._outbox_last_rejection = {'type': etype, 'reason': reason, 'event_id': ev.get('event_id'),
+                                           'at': time.time()}
+            self.logger.warning(f"[OUTBOX] relay rejected type={etype} event_id={ev.get('event_id')} "
+                                f"reason={reason or 'none given'}; dropped")
+
     async def _post_events(self, events: list):
-        """POST /events. Returns (ok, accepted_ids|None, rejected_ids).
+        """POST /events. Returns (ok, accepted_ids|None, rejected).
+        rejected = {event_id: the relay's reason or None}.
 
         ok=False -> network / auth / 4xx (incl. 422 validation) / 5xx:
                     whole batch stays pending, retry with backoff.
@@ -2293,7 +2323,7 @@ class RelayClient:
         stays pending.
         """
         if not self.config.device_id or not self.config.device_secret:
-            return False, None, set()
+            return False, None, {}
         body = {'device_id': self.config.device_id, 'events': events}
         try:
             status, resp = await self._http('POST', '/events', json_body=body, timeout=20.0)
@@ -2301,22 +2331,22 @@ class RelayClient:
             self._outbox_last_status = None
             self._outbox_last_body = ''
             self.logger.debug(f"[OUTBOX] POST /events error: {e}")
-            return False, None, set()
+            return False, None, {}
         if 200 <= status < 300 or status == 409:
             if isinstance(resp, dict):
                 acc = self._id_set(resp.get('accepted')) | self._id_set(
                     resp.get('duplicate') or resp.get('duplicates'))
-                rej = self._id_set(resp.get('rejected'))
+                rej = self._reject_reasons(resp.get('rejected'))
                 if acc or rej:
                     return True, acc, rej
-            return True, None, set()
+            return True, None, {}
         self._outbox_last_status = status
         # Whole-batch refusal (4xx incl. 422 validation, 5xx): a contract or
         # auth mismatch to fix, never a reason to lose rows. The pump's
         # rate-limited outage WARNING carries this snippet.
         self._outbox_last_body = str(resp)[:300] if status in (400, 401, 403, 422) else ''
         self.logger.debug(f"[OUTBOX] POST /events -> {status} {self._outbox_last_body}")
-        return False, None, set()
+        return False, None, {}
 
     # ---- settings -----------------------------------------------------
 
@@ -2558,7 +2588,9 @@ class RelayClient:
             'enabled': self.config.enabled,
             'connected': self._connected,
             'relay_url': self.config.relay_url,
-            'device_id': self.config.device_id[:8] + '...' if self.config.device_id else None
+            'device_id': self.config.device_id[:8] + '...' if self.config.device_id else None,
+            'events_rejected': dict(self._outbox_rejected_counts),
+            'events_rejected_last': self._outbox_last_rejection,
         }
 
 

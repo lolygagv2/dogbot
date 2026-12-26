@@ -25,6 +25,7 @@ sg_mod = types.ModuleType('modes.silent_guardian')
 class _SG:
     config = {'bark_detection': {'loudness_threshold_db': -28}}
     calming_music_playing = False
+    calming_track_starting = False
     def _get_calming_playlist(self):
         return ['songs/default/bach.mp3'], '/tmp'
 sg_mod.get_silent_guardian_mode = lambda: _SG()
@@ -121,7 +122,8 @@ def test_intervention_and_settle():
 
     # kinds
     k = BehaviorEventService.intervention_kind
-    check(k(1, False, False) == 'sound' and k(3, False, False) == 'approach' and k(4, False, False) == 'music'
+    check(k(1, False, False) == 'sound' and k(3, False, False) == 'approach' and k(4, False, False) == 'voice'
+          and k(4, False, True) == 'music' and k(4, True, True) == 'treat'
           and k(2, True, False) == 'treat' and k(2, False, True) == 'music', "intervention kind mapping")
     # L4 no quiet
     s.on_sg_escalation({'escalation_level': 4}, t + 1000)
@@ -229,12 +231,113 @@ def test_stills():
 
 
 def test_music():
+    """Relay shape: music {action: start, track, trigger} when playback opens,
+    music {action: stop, track, trigger, duration_s} when it closes."""
     s, em = svc()
-    s.on_audio_state({'state': 'playing', 'playing': True, 'track': 'songs/default/bach.mp3'}, 6000.0)
+    s.on_audio_state({'state': 'playing', 'playing': True, 'track': 'default/bach.mp3'}, 6000.0)
+    m = em.of('music')
+    check(len(m) == 1 and m[0]['data'] == {'action': 'start', 'track': 'bach.mp3', 'trigger': 'manual',
+                                           'track_class': 'calming'},
+          f"start row when playback opens: file name without its folder, trigger manual ({m[0]['data'] if m else None})")
+    s.on_audio_state({'state': 'playing', 'playing': True, 'track': 'default/bach.mp3'}, 6010.0)
+    check(len(em.of('music')) == 1, "a repeated playing event for the same track adds no row")
     s.on_audio_state({'state': 'stopped', 'playing': False}, 6120.0)
     m = em.of('music')
-    check(len(m) == 1 and m[0]['data']['track_class'] == 'calming' and m[0]['data']['start'] < m[0]['data']['end'],
-          "music row with track_class from the SG playlist")
+    check(len(m) == 2 and m[1]['data'] == {'action': 'stop', 'track': 'bach.mp3', 'trigger': 'manual',
+                                           'duration_s': 120.0, 'track_class': 'calming'},
+          f"stop row with duration_s when playback closes ({m[1]['data'] if len(m) > 1 else None})")
+    s.on_audio_state({'state': 'stopped', 'playing': False}, 6130.0)
+    check(len(em.of('music')) == 2, "a second stopped event adds no row")
+    check(not any('start' in e['data'] or 'end' in e['data'] for e in m), "no old-shape {start, end} keys")
+
+    # Silent Guardian's calming music -> trigger silent_guardian, kept on the stop row
+    s, em = svc()
+    _SG.calming_music_playing = True
+    try:
+        s.on_audio_state({'state': 'playing', 'playing': True, 'track': 'default/bach.mp3'}, 7000.0)
+    finally:
+        _SG.calming_music_playing = False
+    s.on_audio_state({'state': 'stopped', 'playing': False}, 7045.5)
+    m = em.of('music')
+    check([e['data']['action'] for e in m] == ['start', 'stop']
+          and all(e['data']['trigger'] == 'silent_guardian' for e in m) and m[1]['data']['duration_s'] == 45.5,
+          f"SG music: one start + one stop, trigger silent_guardian ({[e['data'] for e in m]})")
+    # ... also while SG is still inside play_file() (flag not yet set)
+    s, em = svc()
+    _SG.calming_track_starting = True
+    try:
+        s.on_audio_state({'state': 'playing', 'playing': True, 'track': 'default/bach.mp3'}, 7100.0)
+    finally:
+        _SG.calming_track_starting = False
+    check(em.of('music')[0]['data']['trigger'] == 'silent_guardian', "trigger silent_guardian while the track is starting")
+
+    # track change: stop for the old track, start for the new one
+    s, em = svc()
+    s.on_audio_state({'state': 'playing', 'playing': True, 'track': 'default/a.mp3'}, 8000.0)
+    s.on_audio_state({'state': 'playing', 'playing': True, 'track': 'default/b.mp3'}, 8030.0)
+    m = [(e['data']['action'], e['data']['track']) for e in em.of('music')]
+    check(m == [('start', 'a.mp3'), ('stop', 'a.mp3'), ('start', 'b.mp3')], f"track change closes and reopens ({m})")
+
+    # music_plan-owned playback: neither row (the trigger sends its own pair),
+    # even when the session has already ended by the time the audio stops
+    s, em = svc()
+    owned = {'v': True}
+    s._music_plan_session_active = lambda: owned['v']
+    s.on_audio_state({'state': 'playing', 'playing': True, 'track': 'default/bach.mp3'}, 9000.0)
+    owned['v'] = False
+    s.on_audio_state({'state': 'stopped', 'playing': False}, 9060.0)
+    check(not em.of('music'), f"plan-triggered music sends no start and no stop here ({em.of('music')})")
+
+    # a file that maps to a registry sound_id ships that id
+    import services.media.sound_registry as sr
+    class _Reg:
+        def id_for_path(self, p):
+            return 'default/lullaby' if p.endswith('/songs/default/lullaby.mp3') else None
+    real, sr.get_sound_registry = sr.get_sound_registry, lambda: _Reg()
+    try:
+        check(BehaviorEventService._wire_track('default/lullaby.mp3') == 'default/lullaby'
+              and BehaviorEventService._wire_track('default/other.mp3') == 'other.mp3',
+              "track = sound_id when the file maps to one, else the file name")
+    finally:
+        sr.get_sound_registry = real
+
+
+def test_intervention_logged_once():
+    """R2: Silent Guardian's _start_intervention publishes sg_intervention_record
+    {triggered} and then sg_escalation. That is ONE intervention."""
+    s, em = svc()
+    t = 12000.0
+    s.on_sg_intervention_record({'phase': 'triggered', 'escalation_level': 4, 'dog_id': 'd1'}, t)
+    s.on_sg_escalation({'escalation_level': 4, 'dog_id': 'd1', 'dog_name': 'Elsa'}, t + 0.01)
+    check(not em.of('intervention'), "the escalation event right after 'triggered' closes nothing")
+    s.on_sg_intervention_record({'phase': 'outcome', 'escalation_level': 4, 'quiet_achieved': True,
+                                 'treat_given': True, 'music_played': True, 'dog_id': 'd1'}, t + 80)
+    iv = em.of('intervention')
+    check(len(iv) == 1, f"one _start_intervention + one outcome -> exactly one intervention row ({len(iv)})")
+    d = iv[0]['data'] if iv else {}
+    check(d.get('result') == 'quiet' and d.get('sg_level') == 4 and d.get('kind') == 'treat'
+          and d.get('music_played') is True and d.get('treat_given') is True and iv[0]['kw'].get('dog_name') == 'Elsa',
+          f"L4 success with a treat still says music was used ({d})")
+    # an EARLIER intervention left open is still closed as no_quiet
+    s.on_sg_intervention_record({'phase': 'triggered', 'escalation_level': 1, 'dog_id': 'd1'}, t + 200)
+    s.on_sg_escalation({'escalation_level': 1, 'dog_id': 'd1'}, t + 200)
+    s.on_sg_intervention_record({'phase': 'triggered', 'escalation_level': 2, 'dog_id': 'd1'}, t + 400)
+    s.on_sg_escalation({'escalation_level': 2, 'dog_id': 'd1'}, t + 400)
+    iv = em.of('intervention')
+    check(len(iv) == 2 and iv[1]['data']['result'] == 'no_quiet' and iv[1]['data']['sg_level'] == 1,
+          f"an earlier open intervention closes as no_quiet when the next one starts ({[e['data'] for e in iv[1:]]})")
+    # another dog inside 2 s is another intervention
+    s.on_sg_escalation({'escalation_level': 2, 'dog_id': 'd2'}, t + 401)
+    check(len(em.of('intervention')) == 3, "a start for another dog is not merged")
+    # R3: level 4 where no track started is not 'music'
+    s2, em2 = svc()
+    s2.on_sg_intervention_record({'phase': 'triggered', 'escalation_level': 4}, t)
+    s2.on_sg_escalation({'escalation_level': 4}, t)
+    s2.on_sg_intervention_record({'phase': 'outcome', 'escalation_level': 4, 'quiet_achieved': False,
+                                  'music_played': False}, t + 90)
+    d = em2.of('intervention')[0]['data']
+    check(d['kind'] == 'voice' and d['music_played'] is False and d['treat_given'] is False,
+          f"L4 with no track started: kind is not music ({d})")
 
 
 def test_mode_change_segments():
@@ -421,6 +524,7 @@ def test_trick_attempt_and_coach_session():
 if __name__ == '__main__':
     test_bark_episode()
     test_intervention_and_settle()
+    test_intervention_logged_once()
     test_pacing()
     test_treat_and_mission_and_status()
     test_stills()

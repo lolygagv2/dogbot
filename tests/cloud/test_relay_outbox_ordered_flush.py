@@ -196,6 +196,11 @@ def test_422_keeps_rows_and_per_row_rejected_drops():
     pend = [e['event_id'] for _, e in ob.pending(10)]
     check(pend == ['id-04999', 'id-05002', 'id-05003'],
           f"dog-less treat held, status+legacy accepted, 5001 rejected+gone, unmentioned rows pending ({pend})")
+    st = rc.get_status()
+    last = st.get('events_rejected_last') or {}
+    check(sum(st['events_rejected'].values()) == 1 and last.get('reason') == 'bad'
+          and last.get('event_id') == 'id-05001' and st['events_rejected'] == {last.get('type'): 1},
+          f"rejected row counted per type with the relay's reason ({st['events_rejected']}, {last})")
     ob.close()
 
 def test_headers():

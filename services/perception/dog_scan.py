@@ -165,6 +165,10 @@ def run_scan(rx_mono: float, dog_id: Optional[str], command_id: Optional[str],
                     f"crops_sent={sent} partial={reply['partial']} duration_ms={duration_ms}")
         _emit_event_later(reply, dog_id, command_id)
         return reply
+    except Exception:
+        with _rate_lock:
+            _last_scan_start = 0.0                  # a failed scan does not start the 30 s clock
+        raise
     finally:
         pool.shutdown(wait=False)
 
