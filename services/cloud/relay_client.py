@@ -2427,6 +2427,13 @@ class RelayClient:
 
     async def _handle_photo_upload_ack(self, data: dict):
         self.logger.info(f"[PHOTO] photo_upload_ack {({k: v for k, v in data.items() if k != 'device_id'})}")
+        if data.get('kind') == 'frame_sample':      # Frame Feed v1: sent only once acked
+            try:
+                from services.perception.frame_feed import handle_ack as frame_feed_ack
+                frame_feed_ack(data)
+            except Exception as e:
+                self.logger.debug(f"[PHOTO] frame_sample ack not applied: {e}")
+            return
         try:
             from services.media.treat_evidence import handle_ack
             handle_ack(data)

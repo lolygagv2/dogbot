@@ -13,6 +13,7 @@ from typing import Optional, Dict, Any, List, Tuple
 
 from core.bus import get_bus, publish_vision_event
 from core.state import get_state, SystemMode
+from services.perception.frame_feed import feed_frame as _frame_feed
 from core.store import get_store
 
 # Dual-stream configuration (R-STREAM / work order §2B):
@@ -1036,6 +1037,16 @@ class DetectorService:
                 ran_ai = (run_full_ai or lightweight_ai_mode) and not self._ai_paused
                 if ran_ai:
                     self._note_detections(frame, dogs)
+                    # Frame Feed v1: hand the processed frame over by reference
+                    # (main-stream frame of the same capture). One attribute
+                    # test while frame_feed_enabled is false; never blocks.
+                    try:
+                        _wall = self._last_frame_time
+                        _frame_feed(self._last_frame, time.monotonic() - (time.time() - _wall), _wall,
+                                    dogs, behaviors, current_mode.value,
+                                    getattr(self.ai, '_last_inference_time', None))
+                    except Exception:
+                        pass
                 if self._oneshot_req.is_set():
                     self._serve_oneshot(frame, dogs, ran_ai)
 

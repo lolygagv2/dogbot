@@ -110,6 +110,12 @@ smart_plug:
 # (or remove) to get exactly the pre-feature behaviour, e.g. for the Dec 9-10 demo.
 dog_identity_enabled: true
 
+# Frame Feed v1 (contract 1.0): dog crops saved and sent as photo_upload
+# frame_sample. This key is only the default; the relay's set_frame_feed
+# command writes the live value to the settings table.
+frame_feed_enabled: false
+camera_id: imx708_wide      # IMX708 Pi Camera Module 3 Wide
+
 ultrasonic_enabled: true    # enabled 2026-11-12 (Morgan); other units have no tweeter
 ultrasonic:
   cooldown_s: 20        # between any two bursts; floor is 20 s (ultrasonic.py)

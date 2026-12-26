@@ -191,6 +191,7 @@ class DispenserService:
         # Dog Identity v1 (set by services/media/treat_evidence.py when the
         # feature is on): beam-break listener and fire_mono -> evidence_id.
         self._beam_listener = None
+        self._frame_feed_listener = None    # Frame Feed v1 treat burst (queues a note, returns)
         self._evidence_lookup = None
 
         # Last spec dispense_log id + confirmation — read by callers linking
@@ -465,6 +466,12 @@ class DispenserService:
         if listener is not None:
             try:
                 listener(now)
+            except Exception:
+                pass
+        ff_listener = self._frame_feed_listener
+        if ff_listener is not None:
+            try:
+                ff_listener(self, now)
             except Exception:
                 pass
 

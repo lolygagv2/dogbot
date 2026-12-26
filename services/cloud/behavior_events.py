@@ -1068,6 +1068,15 @@ class BehaviorEventService:
                 out['light_level'] = int(max(0, min(100, round(out['light_level'] * 100.0 / 255.0))))
         except Exception:
             pass
+        # Frame Feed v1 (F5): four fields, always present, flag on or off.
+        ff = {'frame_feed_enabled': False, 'frame_feed_saved_today': 0,
+              'frame_feed_sent_today': 0, 'frame_feed_unsent': 0}
+        try:
+            from services.perception.frame_feed import get_frame_feed
+            ff = get_frame_feed().status_fields()
+        except Exception:
+            pass
+        out.update(ff)
         return out
 
     def _emit_status(self, now: float, force: bool) -> None:

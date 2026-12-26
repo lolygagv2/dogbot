@@ -427,6 +427,13 @@ class BarkDetectorService:
         confidence = result.get('confidence', 0.0)
         distance = result.get('distance', 'unknown')
 
+        # Frame Feed v1: bark burst (no-op while frame_feed_enabled is false)
+        try:
+            from services.perception.frame_feed import request_burst as _ff_burst
+            _ff_burst('bark')
+        except Exception:
+            pass
+
         # Update statistics
         self.stats['total_barks'] += 1
         self.stats['emotions_detected'][emotion] = \

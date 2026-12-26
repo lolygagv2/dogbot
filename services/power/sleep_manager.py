@@ -60,6 +60,7 @@ PASSIVE_COMMANDS = frozenset({
     'treat_counter_reset', 'treat_counter_set', 'smart_plug', 'local_mode', 'cloud_mode',
     'start_update',
     'set_dog_override', 'clear_dog_override',
+    'set_frame_feed', 'tag_burst',     # Frame Feed v1: a config switch / a recording of what is already seen
 })
 
 

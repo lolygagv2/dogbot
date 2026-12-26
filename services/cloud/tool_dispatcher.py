@@ -559,6 +559,14 @@ class ToolDispatcher:
                                            'moved_degrees}; queues behind a running move/look; gimbal_busy '
                                            'while the owner steers or a trick runs',
                                group=MOTION, queue=True, busy_code='gimbal_busy'))
+        # Frame Feed v1 (contract 1.0, F4).
+        self.register(ToolSpec('set_frame_feed', self._tool_set_frame_feed, 5.0,
+                               description='{enabled: bool}: switch the dog-crop recorder on or off (kept '
+                                           'across restarts) -> {frame_feed_enabled}'))
+        self.register(ToolSpec('tag_burst', self._tool_tag_burst, 9.0,
+                               description='{tag_text: 1-40 chars}: 6 s of dog crops at 5 fps tagged with the '
+                                           'text -> {burst_id, frames_saved}; refused feature_disabled | '
+                                           'invalid_tag_text | rate_limited (8 s apart, 100 a day)'))
         # Dog Identity v1 (contract 1.0). Refused with feature_disabled unless
         # the robot profile sets dog_identity_enabled.
         self.register(ToolSpec('look_at', self._tool_look_at, 25.0,
@@ -847,6 +855,41 @@ class ToolDispatcher:
     LOOK_SETTLE_S = 0.25
 
     # ------------------------------------------------------------- Dog Identity v1
+
+    # ---- Frame Feed v1 ---------------------------------------------------
+
+    def _tool_set_frame_feed(self, args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
+        """set_frame_feed {enabled} (contract F4): write the key, apply at once,
+        send status at once."""
+        enabled = args.get('enabled')
+        if not isinstance(enabled, bool):
+            return _err('invalid_value', 'enabled must be true or false')
+        from services.perception.frame_feed import get_frame_feed
+        ff = get_frame_feed()
+        before = ff.enabled()
+        now_on = ff.set_enabled(enabled)
+        logger.info(f"[FF] set_frame_feed enabled={enabled}")
+        if before != now_on:
+            try:
+                from services.cloud.behavior_events import get_behavior_event_service
+                get_behavior_event_service().emit_status_now()
+            except Exception as e:
+                logger.debug(f"[FF] status push: {e}")
+        return {'ok': True, 'frame_feed_enabled': now_on}
+
+    def _tool_tag_burst(self, args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
+        """tag_burst {tag_text} (contract F4). Runs on the command thread; the
+        recording itself is done by the frame feed worker."""
+        from services.perception.frame_feed import get_frame_feed
+        out = get_frame_feed().tag_burst(args.get('tag_text'))
+        refused = out.get('refused')
+        if refused:
+            logger.info(f"[FF] tag_burst refused: {refused}")
+            return _err(refused, {'feature_disabled': 'frame feed is switched off on this robot',
+                                  'invalid_tag_text': 'tag_text must be 1 to 40 characters',
+                                  'rate_limited': 'one tag burst per 8 s, 100 a day'}[refused])
+        logger.info(f"[FF] tag_burst burst_id={out['burst_id']} frames_saved={out['frames_saved']}")
+        return {'ok': True, 'burst_id': out['burst_id'], 'frames_saved': out['frames_saved']}
 
     def _tool_look_at(self, args: Dict[str, Any], cancel: threading.Event) -> Dict[str, Any]:
         """look_at {pan_deg, tilt_deg} (contract C8): absolute, clamped."""

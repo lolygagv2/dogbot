@@ -688,6 +688,13 @@ class TreatBotMain:
                     start_if_enabled()
                 except Exception as e:
                     self.logger.warning(f"treat evidence not started: {e}")
+                # Frame Feed v1: dog-crop recorder. Starts no thread and writes
+                # nothing unless frame_feed_enabled is set.
+                try:
+                    from services.perception.frame_feed import start_if_enabled as frame_feed_start
+                    frame_feed_start()
+                except Exception as e:
+                    self.logger.warning(f"frame feed not started: {e}")
                 self.logger.info("Behavior event service started (bark_episode/intervention/settle/pacing/treat/music/mission_run/status)")
             except Exception as e:
                 self.logger.error(f"Behavior event service failed to start: {e}")

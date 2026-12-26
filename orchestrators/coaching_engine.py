@@ -804,6 +804,12 @@ class CoachingEngine:
                     speak_bark_svc.suppress_detection(2.5)
                     logger.debug("Bark detection suppressed for speak command audio")
 
+            # Frame Feed v1: cue burst at the moment the cue sound starts (no-op while off)
+            try:
+                from services.perception.frame_feed import request_burst as _ff_burst
+                _ff_burst('cue', cue=trick)
+            except Exception:
+                pass
             self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # CRITICAL: Reset behavior tracking AFTER audio finishes
@@ -1068,6 +1074,12 @@ class CoachingEngine:
         # Say the trick command again - wait for completion
         trick_rules = self.interpreter.get_trick_rules(trick)
         audio_file = trick_rules.get('audio_command', f'{trick}.mp3')
+        # Frame Feed v1: cue burst at the moment the cue sound starts (no-op while off)
+        try:
+            from services.perception.frame_feed import request_burst as _ff_burst
+            _ff_burst('cue', cue=trick)
+        except Exception:
+            pass
         self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # Reset behavior tracking AFTER audio finishes

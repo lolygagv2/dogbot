@@ -827,6 +827,12 @@ class MissionEngine:
         # Play trick command audio
         trick_rules = self.interpreter.get_trick_rules(trick)
         audio_file = trick_rules.get('audio_command', f'{trick}.mp3') if trick_rules else f'{trick}.mp3'
+        # Frame Feed v1: cue burst at the moment the cue sound starts (no-op while off)
+        try:
+            from services.perception.frame_feed import request_burst as _ff_burst
+            _ff_burst('cue', cue=trick)
+        except Exception:
+            pass
         self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # Reset behavior tracking AFTER audio
@@ -1057,6 +1063,12 @@ class MissionEngine:
 
         trick_rules = self.interpreter.get_trick_rules(trick) if trick else {}
         audio_file = trick_rules.get('audio_command', f'{trick}.mp3') if trick_rules else f'{trick}.mp3'
+        # Frame Feed v1: cue burst at the moment the cue sound starts (no-op while off)
+        try:
+            from services.perception.frame_feed import request_burst as _ff_burst
+            _ff_burst('cue', cue=trick)
+        except Exception:
+            pass
         self._play_audio(audio_file, wait=True, timeout=5.0)
 
         self.interpreter.reset_tracking()
