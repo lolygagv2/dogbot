@@ -2392,6 +2392,17 @@ class RelayClient:
                 self.logger.warning(f"[SETTINGS] GET settings for {dog_id} -> {status}")
                 continue
             settings = body.get('settings', body)
+            if isinstance(settings, dict) and 'auto_checks' not in settings:
+                # Relay brief 2026-12-26: auto_checks is read on connect. The
+                # bulk document carries it today; ask for the key by itself
+                # if a relay build ever leaves it out.
+                try:
+                    st, one = await self._http('GET', f'/api/dogs/{dog_id}/settings/auto_checks')
+                    if st == 200 and isinstance(one, dict):
+                        settings = {**settings, 'auto_checks': one if one.get('key') == 'auto_checks'
+                                    else one.get('auto_checks', one)}
+                except Exception as e:
+                    self.logger.warning(f"[SETTINGS] GET auto_checks for {dog_id} failed: {e}")
             result = await loop.run_in_executor(
                 None, lambda s=settings, d=dog_id: rs.apply(s, source='relay_get', dog_id=d))
             self.logger.info(f"[SETTINGS] dog {dog_id}: {result}")

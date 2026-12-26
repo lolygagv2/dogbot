@@ -429,6 +429,12 @@ def mute_audio_for_ptt(duration_seconds: float):
     track = get_audio_track()
     if track:
         track.mute_for_ptt(duration_seconds)
+    # The sound-alert listener must not hear the owner's voice from our speaker.
+    try:
+        from services.perception.sound_alerts import note_own_sound
+        note_own_sound(duration_seconds, 'ptt')
+    except Exception:
+        pass
 
 
 def release_audio_ptt_mute(tail_seconds: float = 0.0):
@@ -436,3 +442,8 @@ def release_audio_ptt_mute(tail_seconds: float = 0.0):
     track = get_audio_track()
     if track:
         track.release_ptt_mute(tail_seconds)
+    try:
+        from services.perception.sound_alerts import note_own_sound_ended
+        note_own_sound_ended('ptt', tail_seconds)
+    except Exception:
+        pass

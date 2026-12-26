@@ -65,6 +65,7 @@ class YAMNetClassifier:
         self._in = None
         self._out = None
         self.labels: List[str] = []
+        self._name_index: Optional[Dict[str, int]] = None
 
     def available(self) -> bool:
         return self.model_path.exists() and self.class_map_path.exists()
@@ -83,6 +84,22 @@ class YAMNetClassifier:
         self._it = it
         logger.info(f"YAMNet loaded: {self.model_path.name}, {len(self.labels)} classes, "
                     f"input {self._in['shape'].tolist()}")
+
+    def window_scores(self, x: np.ndarray, names) -> Dict[str, float]:
+        """Scores of the named classes for ONE window (x: float32 mono 16 kHz,
+        padded / cut to 0.975 s). Used by the continuous sound-alert listener,
+        which needs specific classes rather than the top-k."""
+        with self._lock:
+            self._load()
+            x = np.asarray(x, dtype=np.float32)
+            if len(x) < WINDOW:
+                x = np.pad(x, (0, WINDOW - len(x)))
+            self._it.set_tensor(self._in['index'], np.ascontiguousarray(x[:WINDOW], dtype=np.float32))
+            self._it.invoke()
+            sc = self._it.get_tensor(self._out['index']).reshape(-1, len(self.labels)).mean(0)
+            if self._name_index is None:
+                self._name_index = {n: i for i, n in enumerate(self.labels)}
+            return {n: float(sc[self._name_index[n]]) for n in names if n in self._name_index}
 
     def classify_samples(self, x: np.ndarray, top_k: int = 5) -> List[Dict[str, Any]]:
         """x: float32 mono 16 kHz. Returns top_k [{label, confidence}] (mean

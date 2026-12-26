@@ -151,6 +151,13 @@ class BarkDetectorService:
         Args:
             duration_seconds: How long to suppress detection
         """
+        # Every caller of this is WIM-Z making sound through its speaker, so
+        # the sound-alert listener (which runs in idle too) pauses with it.
+        try:
+            from services.perception.sound_alerts import note_own_sound
+            note_own_sound(duration_seconds, 'speaker')
+        except Exception:
+            pass
         suppress_until = time.time() + duration_seconds
         # Only extend suppression, never shorten it
         if suppress_until > self._speaker_suppress_until:

@@ -691,6 +691,13 @@ class TreatBotMain:
                 self.logger.info("Behavior event service started (bark_episode/intervention/settle/pacing/treat/music/mission_run/status)")
             except Exception as e:
                 self.logger.error(f"Behavior event service failed to start: {e}")
+            # Continuous dog-sound listener -> relay sound_alert. Captures
+            # nothing until the relay's auto_checks.sound_alerts is true.
+            try:
+                from services.perception.sound_alerts import get_sound_alert_service
+                get_sound_alert_service().start()
+            except Exception as e:
+                self.logger.error(f"Sound alert service failed to start: {e}")
 
             # Start dog event logger (persistent behavior logging)
             from services.logging.dog_event_logger import get_dog_event_logger
@@ -3071,6 +3078,13 @@ class TreatBotMain:
                 self.detector.stop_detection()
             if self.bark_detector:
                 self.bark_detector.stop()
+            try:
+                from services.perception.sound_alerts import peek_sound_alert_service
+                _sa = peek_sound_alert_service()
+                if _sa is not None:
+                    _sa.stop()
+            except Exception as e:
+                self.logger.warning(f"Sound alert service stop failed: {e}")
             if self.pantilt:
                 if self.pantilt:
                     self.pantilt.stop_tracking()

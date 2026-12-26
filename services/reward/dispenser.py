@@ -27,6 +27,16 @@ from config.config_loader import get_config
 from config.pins import TreatBotPins
 
 
+def _note_motor_for_sound_alerts(active: bool) -> None:
+    """Tell the sound-alert listener the treat motor is running so it does
+    not report the motor as a noise. Never raises, never blocks."""
+    try:
+        from services.perception.sound_alerts import note_treat_motor
+        note_treat_motor(active)
+    except Exception:
+        pass
+
+
 # dispense_treat(reason=...) values that come from a command (app / relay /
 # connector / agent / schedule / local API), as opposed to an engine reward.
 COMMAND_REASONS = frozenset({'manual', 'cloud_command', 'agent', 'connector', 'schedule',
@@ -311,12 +321,14 @@ class DispenserService:
 
     def _enable_motor(self):
         """Enable TMC2209 (EN LOW)"""
+        _note_motor_for_sound_alerts(True)
         lgpio.gpio_write(self.gpio_chip, self.en_pin, 0)
         time.sleep(0.05)
 
     def _disable_motor(self):
         """Disable TMC2209 (EN HIGH) — motor free-spins"""
         lgpio.gpio_write(self.gpio_chip, self.en_pin, 1)
+        _note_motor_for_sound_alerts(False)
 
     def _step(self, steps, direction, delay=None):
         """

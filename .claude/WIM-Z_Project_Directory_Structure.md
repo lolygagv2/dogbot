@@ -461,3 +461,6 @@ curl -X POST http://localhost:8000/audio/play/file \
 - `services/cloud/music_triggers.py` — runs every relay `music_plan` trigger on the robot (2026-11-18); started by `behavior_events.py`
 - `api/static/wifi.html` — WiFi page at `/wifi` (scan, join, saved, forget); `/system/wifi/saved`, `/system/wifi/forget` in `api/server.py`
 - `tests/cloud/test_music_triggers.py`, `tests/cloud/test_replay_source_not_filtered.py`
+- `services/perception/sound_alerts.py` — continuous dog-sound listener -> relay `sound_alert` (2026-12-26): own PipeWire capture (`parec`), runs in idle / silent_guardian / coach / mission, gated by the relay setting `auto_checks` (per dog, `remote_settings.get_auto_checks`); started by `main_treatbot.py`
+- `ai/dog_sound_mapper.py` — YAMNet scores + pitch/duration features -> whine / whimper / howl / yelp / growl (bark is excluded)
+- `tests/audio/test_sound_alerts.py`

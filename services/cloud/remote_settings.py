@@ -26,6 +26,12 @@ Keys and shapes
   quiet_hours     stored verbatim, exposed via get(); not enforced here.
   notify_rules    {rules: [...]} (relay shape) or a bare list; stored
                   verbatim (relay evaluates).
+  auto_checks     {sound_alerts: bool, sounds: [label...] (empty = all),
+                   min_confidence, min_db (dBFS | null), ...} kept PER DOG
+                  (relay brief 2026-12-26). Read by
+                  services/perception/sound_alerts.py through
+                  get_auto_checks(selected_dog_id); other fields (sg_photo,
+                  cooldown_s, daily_max) are the relay's and stored verbatim.
 Unknown keys are kept for forward compatibility. Nothing here touches the
 SG escalation state machine.
 """
@@ -56,7 +62,7 @@ LOCAL_OVERRIDE_TTL_S = 600.0
 UPSTREAM_BACKOFF_S = (2, 5, 15, 30, 60, 120, 180, 240)
 
 KNOWN_KEYS = ('treat_schedule', 'sg_sensitivity', 'music_plan', 'quiet_hours', 'notify_rules',
-              'missions', 'timezone')
+              'missions', 'timezone', 'auto_checks')
 
 
 class RemoteSettings:
@@ -68,6 +74,7 @@ class RemoteSettings:
                                       'dog_id': None}
         self._store = None
         self._dog_ids: set = set()             # every dog the relay sent settings for
+        self._auto_checks_by_dog: Dict[str, Any] = {}   # dog_id -> auto_checks value
         # Local treat_schedule write awaiting the relay's ack (PUT 2xx or an
         # equal push). {'value': {...}, 'since': mono, 'source': str}
         self._pending_local: Optional[Dict[str, Any]] = None
@@ -108,6 +115,10 @@ class RemoteSettings:
             if isinstance(doc, dict):
                 self._meta['received_at'] = doc.get('received_at')
                 self._versions = dict(doc.get('versions') or {})
+                by_dog = doc.get('auto_checks_by_dog')
+                if isinstance(by_dog, dict):
+                    self._auto_checks_by_dog = {str(k): v for k, v in by_dog.items()
+                                                if isinstance(v, dict)}
         logger.info(f"[SETTINGS] applied cached settings: {result}")
         return True
 
@@ -119,7 +130,8 @@ class RemoteSettings:
             with self._lock:
                 doc = {'settings': self._settings, 'versions': self._versions,
                        'received_at': self._meta['received_at'], 'source': self._meta['source'],
-                       'dog_id': self._meta['dog_id']}
+                       'dog_id': self._meta['dog_id'],
+                       'auto_checks_by_dog': self._auto_checks_by_dog}
             store.set_setting(STORE_KEY, json.dumps(doc, default=str))
         except Exception as e:
             logger.error(f"[SETTINGS] persist failed: {e}")
@@ -177,8 +189,15 @@ class RemoteSettings:
                         raise ValueError("notify_rules must be {rules: [...]} or a list")
                 elif key == 'timezone':
                     self._validate_timezone(value)
+                elif key == 'auto_checks':
+                    self._validate_auto_checks(value)
                 with self._lock:
                     self._settings[key] = value
+                    if key == 'auto_checks' and dog_id:
+                        if isinstance(value, dict):
+                            self._auto_checks_by_dog[str(dog_id)] = dict(value)
+                        else:
+                            self._auto_checks_by_dog.pop(str(dog_id), None)
                     if version is not None:
                         self._versions[key] = version
                     elif key in wrapped_versions:
@@ -528,6 +547,26 @@ class RemoteSettings:
         elif not isinstance(value, list):
             raise ValueError("quiet_hours must be an object or list")
 
+    @staticmethod
+    def _validate_auto_checks(value) -> None:
+        if value is None:
+            return
+        if not isinstance(value, dict):
+            raise ValueError("auto_checks must be an object")
+        if 'sound_alerts' in value and not isinstance(value['sound_alerts'], bool):
+            raise ValueError("auto_checks.sound_alerts must be true or false")
+        sounds = value.get('sounds')
+        if sounds is not None and (not isinstance(sounds, list)
+                                   or not all(isinstance(x, str) for x in sounds)):
+            raise ValueError("auto_checks.sounds must be a list of labels")
+        mc = value.get('min_confidence')
+        if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float))
+                               or not 0.0 <= float(mc) <= 1.0):
+            raise ValueError("auto_checks.min_confidence must be 0..1")
+        md = value.get('min_db')
+        if md is not None and (isinstance(md, bool) or not isinstance(md, (int, float))):
+            raise ValueError("auto_checks.min_db must be a number or null")
+
     def _announce(self, source: str) -> None:
         snapshot = self.get()
         try:
@@ -575,6 +614,31 @@ class RemoteSettings:
     def get_quiet_hours(self):
         with self._lock:
             return self._settings.get('quiet_hours')
+
+    def get_auto_checks(self, dog_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """auto_checks for the selected dog. With no dog selected (or one the
+        relay sent nothing for) the robot still serves all the owner's dogs:
+        the dogs that have sound_alerts on are merged - any label any of them
+        asks for, the lowest thresholds. None = never received = off."""
+        with self._lock:
+            by_dog = {k: dict(v) for k, v in self._auto_checks_by_dog.items()}
+            last = self._settings.get('auto_checks')
+        if dog_id and str(dog_id) in by_dog:
+            return by_dog[str(dog_id)]
+        if not by_dog:
+            return dict(last) if isinstance(last, dict) else None
+        on = [v for v in by_dog.values() if v.get('sound_alerts') is True]
+        if not on:
+            return {'sound_alerts': False}
+        if len(on) == 1:
+            return on[0]
+        lists = [v.get('sounds') or [] for v in on]
+        sounds = [] if any(not x for x in lists) else sorted({str(s) for x in lists for s in x})
+        confs = [v['min_confidence'] for v in on if isinstance(v.get('min_confidence'), (int, float))]
+        dbs = [v['min_db'] for v in on if isinstance(v.get('min_db'), (int, float))]
+        return {'sound_alerts': True, 'sounds': sounds,
+                'min_confidence': min(confs) if confs else None,
+                'min_db': min(dbs) if len(dbs) == len(on) else None}
 
     def get_sg_sensitivity(self) -> Optional[Dict[str, Any]]:
         with self._lock:
