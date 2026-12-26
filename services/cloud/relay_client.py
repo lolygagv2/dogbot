@@ -992,20 +992,36 @@ class RelayClient:
 
         # Handle audio_volume - set system volume over the cloud relay.
         # params: {"volume": 0-100}  ("level" accepted as an alias)
+        # Ack: {command, success, volume, command_id?, error?}. volume is the
+        # level in force after the command (clamped to 0-100), so on a failure
+        # it is the level that was kept. command_id is echoed when one came.
         if command == 'audio_volume':
             raw = params.get('volume', params.get('level'))
             ok = False
+            ack = {'type': 'command_ack', 'command': command, 'success': False}
+            if command_id:
+                ack['command_id'] = command_id
             try:
                 vol = int(raw)
                 from services.media.volume_manager import get_volume_manager
-                ok = get_volume_manager().set_volume(vol)
+                vm = get_volume_manager()
+                ok = bool(vm.set_volume(vol))
+                ack['volume'] = vm.get_volume()
             except (TypeError, ValueError):
                 self.logger.warning(f"audio_volume: invalid value {raw!r}")
+                ack['error'] = 'invalid_value'
+                try:
+                    from services.media.volume_manager import get_volume_manager
+                    ack['volume'] = get_volume_manager().get_volume()
+                except Exception:
+                    pass
             except Exception as e:
                 self.logger.error(f"audio_volume error: {e}")
-            await self._send({
-                'type': 'command_ack', 'command': command, 'success': ok,
-            })
+                ack['error'] = str(e)
+            ack['success'] = ok
+            if not ok and 'error' not in ack:
+                ack['error'] = 'not_applied'
+            await self._send(ack)
             return
 
         # Handle set_video_quality - adaptive bitrate manual override.
