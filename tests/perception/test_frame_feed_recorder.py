@@ -413,6 +413,40 @@ ff2.on_ack({'kind': 'frame_sample', 'sample_id': order[0], 'ok': True, 'duplicat
 check(ff2.status_fields()['frame_feed_sent_today'] == 1, "a second ack for the same sample changes nothing")
 ff2.on_ack({'kind': 'treat_evidence', 'sample_id': order[1]})
 check(ff2.status_fields()['frame_feed_unsent'] == 4, "an ack of another kind is ignored")
+# rejected by the relay (ok:false): never resent, not counted as unsent
+ff2.on_ack({'kind': 'frame_sample', 'sample_id': order[4], 'ok': False, 'error': 'bad box'})
+st = ff2.status_fields()
+rej = ff2._sql(f"SELECT rejected, reject_error, sent FROM {ffm.TABLE} WHERE sample_id = ?", (order[4],), fetch=True)[0]
+check(rej == (1, 'bad box', 0) and st['frame_feed_unsent'] == 3 and st['frame_feed_sent_today'] == 1,
+      "ack ok:false -> rejected with the error text, left out of unsent, not counted as sent")
+ff2.on_ack({'kind': 'frame_sample', 'sample_id': order[4]})
+check(ff2._sql(f"SELECT sent FROM {ffm.TABLE} WHERE sample_id = ?", (order[4],), fetch=True)[0][0] == 0,
+      "a rejected sample stays rejected")
+FAR = T0 + 10 ** 6
+seen = set()
+for _ in range(10):
+    r_ = ff2.next_unsent(now=FAR)
+    if r_ is None or r_['sample_id'] in seen:
+        break
+    seen.add(r_['sample_id'])
+    ff2._sql(f"UPDATE {ffm.TABLE} SET last_attempt_ts = ?, attempts = 1 WHERE sample_id = ?", (FAR, r_['sample_id']))
+check(seen == {order[1], order[2], order[3]}, "a rejected sample is never offered for sending again")
+ff2._sql(f"UPDATE {ffm.TABLE} SET last_attempt_ts = NULL, attempts = 0")
+ff2.on_ack({'kind': 'frame_sample', 'sample_id': order[2]})
+check(ff2.status_fields()['frame_feed_sent_today'] == 2, "ack with no ok field marks the sample sent")
+# a table made before the reject columns existed is upgraded
+_old = os.path.join(TMP, 'old.db')
+_c = sqlite3.connect(_old)
+_c.executescript(ffm._SCHEMA.replace(",\n    rejected INTEGER NOT NULL DEFAULT 0,\n    reject_error TEXT", ""))
+_had = {r[1] for r in _c.execute(f"PRAGMA table_info({ffm.TABLE})")}
+_c.close()
+_ffo = FrameFeed(media_dir=os.path.join(TMP, 'oldm'), db_path=_old, settings=Settings('true'),
+                 camera_id='imx708_wide', context=context, wall=lambda: T0)
+_ffo._open_db()
+_ffo._load_counts()
+check('rejected' not in _had
+      and {'rejected', 'reject_error'} <= {r[1] for r in _ffo._db.execute(f"PRAGMA table_info({ffm.TABLE})")},
+      "an older frame_sample_local table gains the reject columns")
 ff3 = FrameFeed(media_dir=os.path.join(root, 'media'), db_path=os.path.join(root, 'wimz.db'),
                 settings=Settings('true'), camera_id='imx708_wide', context=context, wall=lambda: T0 + 4000)
 ff3._open_db()

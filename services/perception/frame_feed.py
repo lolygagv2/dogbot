@@ -111,7 +111,9 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     captured_ts REAL NOT NULL,
     bytes INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0,
-    last_attempt_ts REAL
+    last_attempt_ts REAL,
+    rejected INTEGER NOT NULL DEFAULT 0,
+    reject_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_{TABLE}_unsent ON {TABLE} (sent, captured_ts);
 """
@@ -327,6 +329,11 @@ class FrameFeed:
         self._dir().mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
         db.executescript(_SCHEMA)
+        have = {r[1] for r in db.execute(f"PRAGMA table_info({TABLE})")}
+        if 'rejected' not in have:              # table made before the reject rule
+            db.execute(f"ALTER TABLE {TABLE} ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0")
+        if 'reject_error' not in have:
+            db.execute(f"ALTER TABLE {TABLE} ADD COLUMN reject_error TEXT")
         db.commit()
         self._db = db
 
@@ -354,7 +361,7 @@ class FrameFeed:
                                    f"AND reason = 'tag'", day_start)
         self._sent_today = q(f"SELECT COUNT(*) FROM {TABLE} WHERE sent = 1 AND sent_at >= ?",
                              iso_z(day_start))
-        self._unsent = q(f"SELECT COUNT(*) FROM {TABLE} WHERE sent = 0")
+        self._unsent = q(f"SELECT COUNT(*) FROM {TABLE} WHERE sent = 0 AND rejected = 0")
         self._counts_loaded = True
 
     def _roll_clock(self, now: float) -> None:
@@ -734,7 +741,7 @@ class FrameFeed:
         limit = FF_ROBOT_DISK_MAX_MB * 1024 * 1024
         if total > limit:
             rows = self._sql(f"SELECT sample_id, file_path, bytes FROM {TABLE} WHERE captured_ts >= ? "
-                             f"ORDER BY sent DESC, captured_ts ASC",
+                             f"ORDER BY (sent + rejected) DESC, captured_ts ASC",
                              (now - FF_ROBOT_DISK_DAYS * 86400.0,), fetch=True)
             for sid, fp, nbytes in rows:
                 if total <= limit:
@@ -748,7 +755,8 @@ class FrameFeed:
                 pass
             self._sql(f"DELETE FROM {TABLE} WHERE sample_id = ?", (sid,))
         if doomed:
-            self._unsent = self._sql(f"SELECT COUNT(*) FROM {TABLE} WHERE sent = 0", fetch=True)[0][0]
+            self._unsent = self._sql(f"SELECT COUNT(*) FROM {TABLE} WHERE sent = 0 AND rejected = 0",
+                                     fetch=True)[0][0]
             logger.info(f"[FF] pruned {len(doomed)} sample(s)")
         return len(doomed)
 
@@ -774,7 +782,8 @@ class FrameFeed:
         """Oldest sample the relay has not acknowledged and that is due."""
         now = now if now is not None else self._wall()
         rows = self._sql(f"SELECT {','.join(_COLUMNS)}, attempts, last_attempt_ts FROM {TABLE} "
-                         f"WHERE sent = 0 ORDER BY captured_ts ASC, sample_id ASC LIMIT 200", fetch=True)
+                         f"WHERE sent = 0 AND rejected = 0 ORDER BY captured_ts ASC, sample_id ASC LIMIT 200",
+                         fetch=True)
         for r in rows:
             row = dict(zip(list(_COLUMNS) + ['attempts', 'last_attempt_ts'], r))
             if row['attempts'] and row['last_attempt_ts']:
@@ -808,15 +817,27 @@ class FrameFeed:
         return bool(ok)
 
     def on_ack(self, ack: Dict[str, Any]) -> None:
-        """photo_upload_ack for a frame_sample: only now is the sample sent."""
+        """photo_upload_ack for a frame_sample, matched by sample_id. Without
+        ok:false the sample is sent. With ok:false the relay refused these
+        bytes for good: mark it rejected, keep the error, never resend."""
         if ack.get('kind') != 'frame_sample' or not ack.get('sample_id') or self._db is None:
             return
-        if ack.get('ok') is False and not ack.get('duplicate'):
-            logger.warning(f"[FF] relay rejected {ack.get('sample_id')}: {ack.get('error')}")
+        sid = str(ack['sample_id'])
         now = self._wall()
+        if ack.get('ok') is False:
+            error = str(ack.get('error') or 'rejected')[:500]
+            with self._db_lock:
+                cur = self._db.execute(f"UPDATE {TABLE} SET rejected = 1, reject_error = ? "
+                                       f"WHERE sample_id = ? AND sent = 0 AND rejected = 0", (error, sid))
+                self._db.commit()
+                n = cur.rowcount
+            if n:
+                self._unsent = max(0, self._unsent - 1)
+                logger.warning(f"[FF] sample {sid} rejected by relay: {error}")
+            return
         with self._db_lock:
-            cur = self._db.execute(f"UPDATE {TABLE} SET sent = 1, sent_at = ? WHERE sample_id = ? AND sent = 0",
-                                   (iso_z(now), str(ack['sample_id'])))
+            cur = self._db.execute(f"UPDATE {TABLE} SET sent = 1, sent_at = ? "
+                                   f"WHERE sample_id = ? AND sent = 0 AND rejected = 0", (iso_z(now), sid))
             self._db.commit()
             n = cur.rowcount
         if n:
@@ -858,7 +879,9 @@ class FrameFeed:
         db = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, timeout=2.0)
         try:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone():
-                self._unsent = db.execute(f"SELECT COUNT(*) FROM {TABLE} WHERE sent = 0").fetchone()[0]
+                cols = {r[1] for r in db.execute(f"PRAGMA table_info({TABLE})")}
+                self._unsent = db.execute(f"SELECT COUNT(*) FROM {TABLE} WHERE sent = 0"
+                                          + (" AND rejected = 0" if 'rejected' in cols else "")).fetchone()[0]
         finally:
             db.close()
 
