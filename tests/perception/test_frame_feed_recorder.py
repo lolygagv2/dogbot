@@ -227,12 +227,13 @@ check(r[0.9]['local_label'] == 'sit' and r[0.8]['local_label'] == 'lie' and r[0.
       "no pipeline label (Silent Guardian): each saved box gets this frame's pose guess")
 src_ = dict(ff._sql(f"SELECT local_label, label_source FROM {ffm.TABLE}", fetch=True))
 check(set(src_.values()) == {'frame_guess'}, "a guessed label is marked frame_guess in the local table")
+check(ffm.FrameFeed.meta_for(ff.next_unsent())['label_source'] == 'frame_guess', "label_source frame_guess is sent with the upload")
 ff, root = make()
 d1 = dog(w=150, h=260)
 ff._process((FR, 0.0, T0, [d1], [Beh('stand', 0.9, 0)], 'coach', None, [pose_for(d1)]))
 x = rows(ff)[0]
 check((x['local_label'], x['local_conf']) == ('stand', 0.9)
-      and ff._sql(f"SELECT label_source FROM {ffm.TABLE}", fetch=True)[0][0] == 'pipeline',
+      and ffm.FrameFeed.meta_for(ff.next_unsent())['label_source'] == 'pipeline',
       "a pipeline label is never replaced by the guess")
 ff, root = make()
 for i in range(100):
@@ -449,7 +450,8 @@ m = sent[0][0]
 F3 = {'kind', 'sample_id', 'captured_at', 'reason', 'burst_id', 'burst_seq', 'tag_text', 'mode', 'cue', 'box',
       'frame_w', 'frame_h', 'light_level', 'ir_mode', 'pan_deg', 'tilt_deg', 'camera_id', 'local_label',
       'local_conf', 'dog_id', 'detector_model', 'pose_model'}
-check(set(m) == F3 and m['kind'] == 'frame_sample', "photo_upload metadata has exactly the 22 F3 fields")
+check(set(m) == F3 | {'label_source'} and m['kind'] == 'frame_sample' and m['label_source'] is None,
+      "photo_upload metadata has the 22 F3 fields plus label_source (null when there is no label)")
 check(set(m['box']) == {'x', 'y', 'w', 'h', 'conf'} and m['ir_mode'] is False, "box {x,y,w,h,conf}; ir_mode is a bool")
 check(sent[0][2] == order[0] + '.jpg' and open(sent[0][1], 'rb').read(2) == b'\xff\xd8', "the file sent is the crop JPEG")
 check(ff2.status_fields()['frame_feed_unsent'] == 5, "handed to the relay but not acked: still unsent")

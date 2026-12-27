@@ -337,7 +337,7 @@ class FrameFeed:
             db.execute(f"ALTER TABLE {TABLE} ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0")
         if 'reject_error' not in have:
             db.execute(f"ALTER TABLE {TABLE} ADD COLUMN reject_error TEXT")
-        if 'label_source' not in have:          # 'pipeline' | 'frame_guess' (local only)
+        if 'label_source' not in have:          # 'pipeline' | 'frame_guess' (sent as label_source)
             db.execute(f"ALTER TABLE {TABLE} ADD COLUMN label_source TEXT")
         db.commit()
         self._db = db
@@ -832,17 +832,21 @@ class FrameFeed:
             'pan_deg': row['pan_deg'], 'tilt_deg': row['tilt_deg'], 'camera_id': row['camera_id'],
             'local_label': row['local_label'], 'local_conf': row['local_conf'], 'dog_id': row['dog_id'],
             'detector_model': row['detector_model'], 'pose_model': row['pose_model'],
+            # Relay brief 2026-12-27: where local_label came from. 'pipeline'
+            # = the label stage's own output, 'frame_guess' = this frame's
+            # keypoints read by the geometric rules, null = no label.
+            'label_source': row.get('label_source'),
         }
 
     def next_unsent(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Oldest sample the relay has not acknowledged and that is due."""
         now = now if now is not None else self._wall()
-        rows = self._sql(f"SELECT {','.join(_COLUMNS)}, attempts, last_attempt_ts FROM {TABLE} "
+        rows = self._sql(f"SELECT {','.join(_COLUMNS)}, attempts, last_attempt_ts, label_source FROM {TABLE} "
                          f"WHERE sent = 0 AND rejected = 0 "
                          f"ORDER BY (reason = 'tag') DESC, captured_ts ASC, sample_id ASC LIMIT 200",
                          fetch=True)
         for r in rows:
-            row = dict(zip(list(_COLUMNS) + ['attempts', 'last_attempt_ts'], r))
+            row = dict(zip(list(_COLUMNS) + ['attempts', 'last_attempt_ts', 'label_source'], r))
             if row['attempts'] and row['last_attempt_ts']:
                 wait = ACK_RETRY_S[min(row['attempts'], len(ACK_RETRY_S)) - 1]
                 if now - row['last_attempt_ts'] < wait:
