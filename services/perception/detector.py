@@ -1341,6 +1341,14 @@ class DetectorService:
                     'behavior': behavior_name,
                     'confidence': confidence,
                     'duration': getattr(behavior, 'duration', 0.0),
+                    # Scoring gates (core/behavior_interpreter.py): the box the
+                    # label belongs to and how many dogs share the frame.
+                    'bbox': ([dogs[i].x1, dogs[i].y1, dogs[i].x2, dogs[i].y2]
+                             if 0 <= i < len(dogs) else None),
+                    'frame_w': AI_RESOLUTION[0], 'frame_h': AI_RESOLUTION[1],
+                    'dogs_in_frame': len(dogs),
+                    # 'turn' = spin judged as one full turn over time
+                    'method': getattr(behavior, 'method', None),
                     'timestamp': time.time()
                 }, 'detector_service')
 

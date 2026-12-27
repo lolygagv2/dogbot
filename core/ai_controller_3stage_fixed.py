@@ -158,6 +158,8 @@ class AI3StageControllerFixed:
         self.pose_validator = get_pose_validator(validator_config)
         self._validation_enabled = True  # Can be disabled for debugging
         self._temporal_voting_enabled = True  # Can be disabled for debugging
+        from services.ai.turn_tracker import TurnTracker
+        self.turn_tracker = TurnTracker()
         self._lstm_spin_streak = {}  # dog_idx -> consecutive LSTM spin frames (anti-blip gate)
         # Per-stage timing profile (2026-07-25 FPS investigation): accumulates
         # seconds per stage, logged+reset every 50 processed frames.
@@ -948,6 +950,29 @@ class AI3StageControllerFixed:
                 dog_range = range(max_dogs)
 
             for dog_idx in dog_range:
+                # SPIN as movement over time (services/ai/turn_tracker.py): one
+                # full turn of the body axis inside 4 s. Runs on every frame,
+                # before the still-pose classifiers and their skips — a turning
+                # dog is blurred and clipped more often than a posing one.
+                if dog_idx < len(current_poses) and current_poses[dog_idx] is not None:
+                    try:
+                        _tp = current_poses[dog_idx]
+                        _td = _tp.detection
+                        _turned, _turn_conf = self.turn_tracker.update(
+                            f"dog_{dog_idx}", _tp.keypoints, (_td.x1, _td.y1, _td.x2, _td.y2), current_time)
+                    except Exception as e:
+                        _turned, _turn_conf = False, 0.0
+                        logger.debug(f"turn tracker: {e}")
+                    if _turned:
+                        self._lstm_spin_streak.pop(dog_idx, None)
+                        if self._check_cooldown('spin', dog_idx):
+                            _res = BehaviorResult('spin', _turn_conf, current_time, dog_index=dog_idx)
+                            _res.method = 'turn'
+                            behaviors.append(_res)
+                            self._update_cooldown('spin', dog_idx)
+                            logger.info(f"Behavior: spin (full turn, conf={_turn_conf:.2f})")
+                        continue
+
                 # Skip dogs with invalid poses (from validation) — applies to both paths
                 if dog_idx < len(valid_dog_mask) and not valid_dog_mask[dog_idx]:
                     logger.debug(f"Skipping dog {dog_idx} due to invalid pose")

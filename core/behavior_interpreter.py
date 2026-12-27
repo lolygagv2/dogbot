@@ -32,6 +32,36 @@ class TrickCheckResult:
     hold_duration: float = 0.0
     confidence: float = 0.0
     reason: str = ""
+    # Why the dog cannot be scored right now, or None: 'cut' (box cut by the
+    # frame edge), 'too_large' (dog against the lens), 'two_dogs' (two dogs in
+    # view and no way to tell which one is the session dog).
+    blocked: Optional[str] = None
+
+
+# Scoring gates (coaching session 2026-12-27: sit scored on a standing dog
+# against the lens, laydown scored with two dogs in view).
+FRAME_EDGE_MARGIN_FRAC = 0.02     # box this close to a frame edge is cut by it
+MAX_BOX_AREA_FRAC = 0.60          # box covering more of the frame is too large to judge
+BLOCK_RESET_FRAMES = 2            # this many unjudgeable frames in a row drop the hold
+BLOCK_RECENT_S = 1.0              # check_trick reports "blocked" this long after the last such frame
+MIN_CONFIRM_FRAMES = 3            # behavior events of the pose needed before success (spin exempt)
+
+
+def framing_problem(bbox, frame_w, frame_h) -> Optional[str]:
+    """'cut' / 'too_large' when the pose of this box cannot be judged, else None."""
+    try:
+        x1, y1, x2, y2 = (float(v) for v in bbox[:4])
+        w, h = float(frame_w), float(frame_h)
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    if ((x2 - x1) * (y2 - y1)) / (w * h) > MAX_BOX_AREA_FRAC:
+        return 'too_large'
+    m = FRAME_EDGE_MARGIN_FRAC
+    if x1 <= m * w or y1 <= m * h or x2 >= (1 - m) * w or y2 >= (1 - m) * h:
+        return 'cut'
+    return None
 
 
 class BehaviorInterpreter:
@@ -70,6 +100,13 @@ class BehaviorInterpreter:
         self._pending_confidence: float = 0.0
         self._pending_count: int = 0
         self._debounce_threshold: int = 2  # Need 2 consecutive frames to switch (was 3)
+
+        # Scoring gates
+        self._confirm_count: int = 0            # behavior events of the current pose
+        self._block_reason: Optional[str] = None
+        self._block_time: float = 0.0
+        self._block_streak: int = 0
+        self.min_confirm_frames: int = MIN_CONFIRM_FRAMES
 
         # Target behavior: when set, the interpreter becomes "sticky" on the target.
         # Once the target behavior is detected, it requires a much higher debounce
@@ -151,11 +188,16 @@ class BehaviorInterpreter:
 
             if behavior:
                 # Pass event timestamp to filter out stale threaded callbacks
+                d = event.data
                 self._update_detection(behavior, confidence, event.timestamp,
-                                       dog_name=event.data.get('dog_name'))
+                                       dog_name=d.get('dog_name'), bbox=d.get('bbox'),
+                                       frame_size=(d.get('frame_w'), d.get('frame_h')),
+                                       dogs_in_frame=d.get('dogs_in_frame') or 1,
+                                       method=d.get('method'))
 
     def _update_detection(self, behavior: str, confidence: float, event_timestamp: float = None,
-                          dog_name: Optional[str] = None):
+                          dog_name: Optional[str] = None, bbox=None, frame_size=(None, None),
+                          dogs_in_frame: int = 1, method: Optional[str] = None):
         """Update current detection state
 
         Args:
@@ -173,6 +215,32 @@ class BehaviorInterpreter:
                 logger.debug(f"Ignoring stale event: {behavior} @ {event_timestamp:.3f} < reset @ {self._reset_timestamp:.3f}")
                 return  # Ignore stale event - it was published before reset
 
+            # Scoring gates: a frame whose pose cannot be judged, or that may
+            # belong to another dog, never counts. Two in a row drop the hold.
+            # A full turn was judged over several seconds of movement; the box
+            # being cut on one frame of it says nothing, so only the two-dog
+            # rule applies to it.
+            full_turn = behavior == 'spin' and method == 'turn'
+            block = None
+            if int(dogs_in_frame or 1) >= 2 and not dog_name:
+                block = 'two_dogs'
+            elif bbox is not None and not full_turn:
+                block = framing_problem(bbox, frame_size[0], frame_size[1])
+            if block:
+                self._block_reason = block
+                self._block_time = now
+                self._block_streak += 1
+                if self._block_streak >= BLOCK_RESET_FRAMES and self._last_behavior is not None:
+                    logger.debug(f"Hold dropped: {self._block_streak} unjudgeable frames ({block})")
+                    self._last_behavior = None
+                    self._behavior_start_time = 0.0
+                    self._last_confidence = 0.0
+                    self._confirm_count = 0
+                    self._pending_behavior = None
+                    self._pending_count = 0
+                return
+            self._block_streak = 0
+
             threshold = self.confidence_thresholds.get(behavior, 0.7)
 
             if confidence >= threshold:
@@ -189,11 +257,16 @@ class BehaviorInterpreter:
                         return
 
                 if behavior != self._last_behavior:
-                    if self._last_behavior is None and behavior not in self.TRANSIENT_BEHAVIORS:
-                        # First detection after reset — accept immediately
+                    if full_turn or (self._last_behavior is None and behavior not in self.TRANSIENT_BEHAVIORS):
+                        # First detection after reset — accept immediately.
+                        # A full turn is accepted at once too: it is already a
+                        # judgement over time, and with spin's 3 s cooldown two
+                        # consecutive spin events can never arrive (which is
+                        # why a debounced spin was never recognised).
                         self._last_behavior = behavior
                         self._behavior_start_time = now
                         self._last_confidence = confidence
+                        self._confirm_count = 1
                         self._pending_behavior = None
                         self._pending_count = 0
                         logger.debug(f"Behavior: None -> {behavior} (conf={confidence:.2f}) @ {now:.3f}")
@@ -225,6 +298,7 @@ class BehaviorInterpreter:
                             self._last_behavior = behavior
                             self._behavior_start_time = now
                             self._last_confidence = self._pending_confidence
+                            self._confirm_count = 1
                             self._pending_behavior = None
                             self._pending_count = 0
                             logger.debug(f"Behavior: {prev} -> {behavior} (conf={confidence:.2f}) @ {now:.3f}")
@@ -236,6 +310,7 @@ class BehaviorInterpreter:
                 else:
                     # Same behavior - update confidence (keep max) and clear pending
                     self._last_confidence = max(self._last_confidence, confidence)
+                    self._confirm_count += 1
                     self._pending_behavior = None
                     self._pending_count = 0
 
@@ -280,8 +355,23 @@ class BehaviorInterpreter:
             self._pending_behavior = None
             self._pending_count = 0
             self._pending_confidence = 0.0
+            self._confirm_count = 0
+            self._block_reason = None
+            self._block_time = 0.0
+            self._block_streak = 0
             self._target_behavior = None
             self._reset_timestamp = time.time()  # Events before this are stale
+        # A turn that began before the cue must not count toward a spin
+        # (peek only: never build the detector from here)
+        try:
+            import sys
+            det = getattr(sys.modules.get('services.perception.detector'), '_detector_instance', None)
+            tracker = getattr(getattr(det, 'ai', None), 'turn_tracker', None)
+            if tracker is not None:
+                tracker.reset()
+        except Exception:
+            pass
+        with self._lock:
             logger.debug(f"Reset tracking (was: {old_behavior}, held: {old_hold:.1f}s) @ {self._reset_timestamp:.3f}")
 
     def check_trick(self, trick_name: str, dog_id: str = None) -> TrickCheckResult:
@@ -307,6 +397,14 @@ class BehaviorInterpreter:
         conf_threshold = rules.get('confidence_threshold', 0.65)
 
         with self._lock:
+            # The dog cannot be scored right now (cut box, too close, two dogs)
+            blocked = None
+            if self._block_reason and time.time() - self._block_time <= BLOCK_RECENT_S:
+                blocked = self._block_reason
+                if not self._last_behavior:
+                    return TrickCheckResult(completed=False, blocked=blocked,
+                                            reason=f"Cannot judge the pose: {blocked}")
+
             # Check if detection is stale (>2 sec old)
             if time.time() - self._last_update_time > 2.0:
                 return TrickCheckResult(completed=False, reason="No recent detection")
@@ -353,6 +451,16 @@ class BehaviorInterpreter:
                     reason=f"Hold: {hold_duration:.1f}s / {hold_required}s"
                 )
 
+            # Several frames must agree (spin is a movement, judged elsewhere)
+            if self._last_behavior != 'spin' and self._confirm_count < self.min_confirm_frames:
+                return TrickCheckResult(
+                    completed=False,
+                    behavior_detected=self._last_behavior,
+                    confidence=self._last_confidence,
+                    hold_duration=hold_duration,
+                    reason=f"Frames: {self._confirm_count} / {self.min_confirm_frames}"
+                )
+
             # Success!
             logger.debug(f"Trick completed: {trick_name} -> {self._last_behavior} "
                         f"(hold={hold_duration:.2f}s >= {hold_required}s, conf={self._last_confidence:.2f})")
@@ -363,6 +471,14 @@ class BehaviorInterpreter:
                 hold_duration=hold_duration,
                 reason="Trick completed"
             )
+
+    def blocked_reason(self) -> Optional[str]:
+        """'cut' / 'too_large' / 'two_dogs' while the dog in view cannot be
+        scored (seen within the last second), else None."""
+        with self._lock:
+            if self._block_reason and time.time() - self._block_time <= BLOCK_RECENT_S:
+                return self._block_reason
+            return None
 
     def get_trick_rules(self, trick_name: str) -> Dict[str, Any]:
         """Get rules for a specific trick"""

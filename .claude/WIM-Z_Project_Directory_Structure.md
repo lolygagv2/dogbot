@@ -466,5 +466,8 @@ curl -X POST http://localhost:8000/audio/play/file \
 - `tests/audio/test_sound_alerts.py`
 - `services/perception/frame_feed.py` — Frame Feed v1 (2026-12-26): dog crops from already-processed frames -> `<media>/frame_feed/` + table `frame_sample_local` (wimz.db) -> relay `photo_upload` kind `frame_sample`; behind `frame_feed_enabled` (settings table, default false; profile key `camera_id`); commands `set_frame_feed` / `tag_burst` in `services/cloud/tool_dispatcher.py`; hooks in detector loop, dispenser beam, bark detector, coach/mission cue
 - `tests/perception/test_frame_feed_recorder.py`
+- `services/ai/turn_tracker.py` — spin judged as one full body turn over time (2026-12-27), called per frame from `core/ai_controller_3stage_fixed.py`
+- `services/media/speak_judge.py` — speak trick judged on the YAMNet bark score during the coach's listening window; clips in `<media>/speak_clips` (2026-12-27)
+- `tests/core/test_coach_scoring_gates.py`
 - `services/media/agent_conversation.py` — `play_sound` with `listen_after`: beep, listening light, voice-detected recording (memory only), POST `/agent/utterance`, reply, repeat (2026-12-26); started from `tool_dispatcher._tool_play_sound`
 - `tests/media/test_agent_conversation.py`

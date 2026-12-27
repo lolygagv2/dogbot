@@ -849,10 +849,26 @@ class BehaviorEventService:
             if event.subtype == 'treat_dispensed':
                 d = event.data or {}
                 now = d.get('timestamp') or getattr(event, 'timestamp', None) or time.time()
+                # One treat event per treat (2026-12-27: 6 treats dropped, 4
+                # events sent — a dispense that drops 2, or re-dispenses, is
+                # still one bus event with treats_dispensed = 2).
+                try:
+                    n_treats = max(1, int(d.get('treats_dispensed') or 1))
+                except (TypeError, ValueError):
+                    n_treats = 1
                 if (d.get('reason') or '') == 'coaching_reward':
                     with self._lock:
                         if self._coach is not None:
-                            self._coach['treats'] += 1
+                            self._coach['treats'] += n_treats
+                for _extra in range(n_treats - 1):
+                    self.emitter.emit('treat', {
+                        'time': _iso(float(now)),
+                        'source': treat_source(d.get('reason')),
+                        'command_id': d.get('command_id'),
+                        'reason': d.get('reason'),
+                        'behavior': d.get('behavior') or None,
+                        **({'evidence_id': d['evidence_id']} if d.get('evidence_id') else {}),
+                    }, dog_id=d.get('dog_id'), dog_name=d.get('dog_name'), id_method=d.get('id_method'))
                 self._emit_with_still('treat', {
                     'time': _iso(float(now)),
                     'source': treat_source(d.get('reason')),

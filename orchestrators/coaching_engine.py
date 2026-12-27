@@ -839,6 +839,7 @@ class CoachingEngine:
             self.bark_timestamps = []
             self._listening_started_at = time.time()  # Record BEFORE enabling (for stale event filtering)
             self.listening_for_barks = True
+            self._start_speak_judge()
             logger.debug(f"Listening for barks (speak trick) from {self._listening_started_at:.3f}...")
 
         self.current_session.command_time = time.time()
@@ -885,6 +886,78 @@ class CoachingEngine:
             return 'no_dog'
         return 'timeout'
 
+    # ---- scoring gates (coaching session 2026-12-27) ----------------------
+
+    BACK_UP_REPEAT_S = 6.0        # "back up" at most this often
+    BACK_UP_MAX_EXTRA_S = 10.0    # extra watch time granted while the dog is too close
+
+    def _unscorable_wait(self, trick: str, dog_name: str) -> float:
+        """Called every watching tick. While the interpreter cannot score the
+        dog (box cut by the frame edge / too large) say "back up" and add the
+        time spent that way to the watch window (capped). Returns the extra
+        seconds granted so far for this cue."""
+        now = time.time()
+        key = self.current_session.command_time if self.current_session else None
+        st = getattr(self, '_unscorable', None)
+        if st is None or st['key'] != key:
+            st = self._unscorable = {'key': key, 'extra': 0.0, 'tick': now, 'said': 0.0, 'reason': None}
+        dt = min(max(now - st['tick'], 0.0), 0.5)
+        st['tick'] = now
+        try:
+            reason = self.interpreter.blocked_reason()
+        except Exception:
+            reason = None
+        if not reason:
+            return st['extra']
+        if reason in ('cut', 'too_large'):
+            st['extra'] = min(self.BACK_UP_MAX_EXTRA_S, st['extra'] + dt)
+        if now - st['said'] >= self.BACK_UP_REPEAT_S:
+            st['said'] = now
+            if reason == 'two_dogs':
+                logger.info(f"[COACH] Not scoring {trick}: two dogs in view, cannot tell which is {dog_name}")
+            else:
+                logger.info(f"[COACH] Not scoring {trick}: dog {reason.replace('_', ' ')} — asking it to back up")
+                self._play_audio('back_up.mp3', wait=False)
+            self._emit_coach_progress({'stage': 'two_dogs' if reason == 'two_dogs' else 'back_up',
+                                       'trick': trick, 'dog_name': dog_name, 'reason': reason})
+        return st['extra']
+
+    def _start_speak_judge(self) -> None:
+        """Speak trick: score the microphone with the bark classifier for the
+        listening window (services/media/speak_judge.py)."""
+        self._finish_speak_judge('abandoned')
+        try:
+            from services.media.speak_judge import SpeakJudge
+            judge = SpeakJudge()
+            if judge.start():
+                self._speak_judge = judge
+            else:
+                logger.warning("[COACH] speak judge unavailable — falling back to the bark gate")
+        except Exception as e:
+            logger.warning(f"[COACH] speak judge failed to start: {e}")
+
+    def _speak_verdict(self, min_barks: int):
+        """(spoke, confidence). With the judge: a classifier-accepted bark
+        that began after listening started; confidence is its bark score.
+        Without it (no mic / no model): the old gate count, confidence 0.5."""
+        judge = getattr(self, '_speak_judge', None)
+        if judge is not None and judge.available:
+            best = judge.best_bark(self._listening_started_at)
+            return (True, round(float(best['bark']), 3)) if best else (False, 0.0)
+        return (self.bark_count >= min_barks, 0.5)
+
+    def _finish_speak_judge(self, result: str) -> None:
+        judge, self._speak_judge = getattr(self, '_speak_judge', None), None
+        if judge is None:
+            return
+        try:
+            summary = judge.summary()
+            path = judge.finish(result)
+            if result != 'abandoned':
+                logger.info(f"[COACH] speak {result}: {summary} clip={path}")
+        except Exception as e:
+            logger.debug(f"[COACH] speak judge finish: {e}")
+
     def _state_watching(self):
         """Watch for behavior response using BehaviorInterpreter (Layer 1)"""
         if not self.current_session:
@@ -911,24 +984,28 @@ class CoachingEngine:
                 self.listening_for_barks = False
                 self.fsm_state = CoachState.FAILURE
                 logger.info(f"Speak failed - too many barks ({self.bark_count})")
+                self._finish_speak_judge('too_many_barks')
                 self._report_attempt('wrong_pose', behavior='too_many_barks')
                 return
 
-            # Check if we have enough barks (success!)
-            if self.bark_count >= min_barks:
+            # A real bark after the cue (classifier score, not the energy gate)
+            spoke, speak_conf = self._speak_verdict(min_barks)
+            if spoke:
                 self.listening_for_barks = False
                 self.current_session.success = True
                 self.current_session.behavior_detected = 'bark'
                 self.fsm_state = CoachState.SUCCESS
-                logger.info(f"Success! Dog spoke with {self.bark_count} bark(s)")
-                self._report_attempt('success', confidence=1.0, behavior='bark')
+                logger.info(f"Success! Dog spoke (bark score {speak_conf:.2f}, gate events {self.bark_count})")
+                self._finish_speak_judge('success')
+                self._report_attempt('success', confidence=speak_conf, behavior='bark')
                 return
 
             # Check timeout (no barks or not enough)
             if watch_elapsed >= speak_timeout:
                 self.listening_for_barks = False
                 self.fsm_state = CoachState.FAILURE
-                logger.info(f"Speak timeout - only {self.bark_count} bark(s), need {min_barks}")
+                logger.info(f"Speak timeout - no bark heard (gate events {self.bark_count})")
+                self._finish_speak_judge('timeout')
                 self._report_attempt(self._failure_result(None))
                 return
 
@@ -948,6 +1025,11 @@ class CoachingEngine:
                 'hold_duration': result.hold_duration if result else 0.0,
                 'elapsed': round(watch_elapsed, 1)
             })
+
+        # Dog against the lens / cut by the frame edge: ask it to back up and
+        # give it the time that took. Two dogs and no way to tell them apart:
+        # nothing is scored.
+        detection_window += self._unscorable_wait(expected_trick, dog_name)
 
         if result.completed:
             self.current_session.success = True
@@ -1098,6 +1180,7 @@ class CoachingEngine:
             self.bark_timestamps = []
             self._listening_started_at = time.time()  # Record BEFORE enabling (for stale event filtering)
             self.listening_for_barks = True
+            self._start_speak_judge()
             logger.debug(f"Listening for barks (speak trick retry) from {self._listening_started_at:.3f}...")
 
         self.current_session.command_time = time.time()
@@ -1129,24 +1212,28 @@ class CoachingEngine:
                 self.listening_for_barks = False
                 self.fsm_state = CoachState.FINAL_FAILURE
                 logger.info(f"Retry speak failed - too many barks ({self.bark_count})")
+                self._finish_speak_judge('too_many_barks')
                 self._report_attempt('wrong_pose', behavior='too_many_barks')
                 return
 
-            # Check if we have enough barks (success!)
-            if self.bark_count >= min_barks:
+            # A real bark after the cue (classifier score, not the energy gate)
+            spoke, speak_conf = self._speak_verdict(min_barks)
+            if spoke:
                 self.listening_for_barks = False
                 self.current_session.success = True
                 self.current_session.behavior_detected = 'bark'
                 self.fsm_state = CoachState.SUCCESS
-                logger.info(f"Success on retry! Dog spoke with {self.bark_count} bark(s)")
-                self._report_attempt('success', confidence=1.0, behavior='bark')
+                logger.info(f"Success on retry! Dog spoke (bark score {speak_conf:.2f}, gate events {self.bark_count})")
+                self._finish_speak_judge('success')
+                self._report_attempt('success', confidence=speak_conf, behavior='bark')
                 return
 
             # Check timeout
             if watch_elapsed >= speak_timeout:
                 self.listening_for_barks = False
                 self.fsm_state = CoachState.FINAL_FAILURE
-                logger.info(f"Retry speak timeout - only {self.bark_count} bark(s)")
+                logger.info(f"Retry speak timeout - no bark heard (gate events {self.bark_count})")
+                self._finish_speak_judge('timeout')
                 self._report_attempt(self._failure_result(None))
                 return
 
@@ -1154,6 +1241,8 @@ class CoachingEngine:
 
         # Standard pose-based tricks - use BehaviorInterpreter
         result = self.interpreter.check_trick(expected_trick, dog_id=dog_name)
+
+        detection_window += self._unscorable_wait(expected_trick, dog_name)
 
         if result.completed:
             self.current_session.success = True
