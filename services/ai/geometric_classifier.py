@@ -30,6 +30,8 @@ from services.ai import dog_keypoints as _kp
 
 logger = logging.getLogger(__name__)
 
+UNCLEAR = "unclear"   # the view cannot show the pose: not a behavior, never scored
+
 
 @dataclass
 class GeometricConfig:
@@ -55,6 +57,7 @@ class GeometricConfig:
     stand_rump_min_h: float = 0.50    # at or above: standing
     sit_rump_min_h: float = 0.20      # between this and stand_rump_min_h: sitting
     stand_back_level_min: float = 0.20  # tail base this far above the front elbows: standing
+    behind_rear_paw_lower: float = 0.05  # rear paws this much lower than front paws: seen from behind
 
     # Paw position thresholds for cross detection
     cross_paw_max_distance: float = 0.15  # Paws within 15% of bbox width
@@ -144,6 +147,10 @@ class GeometricClassifier:
         if spin_detected:
             return "spin", spin_conf, "geometric_temporal"
 
+        problem = self.view_problem(norm_kpts, confident_mask)
+        if problem:
+            return UNCLEAR, 0.0, problem
+
         # If we have enough keypoints, use full geometric analysis
         if num_confident >= self.config.high_conf_keypoints:
             behavior, conf = self._classify_with_keypoints(norm_kpts, aspect_ratio, confident_mask)
@@ -162,12 +169,34 @@ class GeometricClassifier:
         keypoints = np.asarray(keypoints, dtype=float)
         if keypoints.ndim == 2 and keypoints.shape[1] >= 3:
             confident_mask = keypoints[:, 2] >= self.config.min_keypoint_conf
+            norm_kpts = self._normalize_keypoints(keypoints, bbox)
+            problem = self.view_problem(norm_kpts, confident_mask)
+            if problem:
+                return UNCLEAR, 0.0, problem
             if int(np.sum(confident_mask)) >= self.config.high_conf_keypoints:
-                behavior, conf = self._classify_with_keypoints(
-                    self._normalize_keypoints(keypoints, bbox), aspect_ratio, confident_mask)
+                behavior, conf = self._classify_with_keypoints(norm_kpts, aspect_ratio, confident_mask)
                 return behavior, conf, "geometric"
+        else:
+            return UNCLEAR, 0.0, "front_no_rear"
         behavior, conf = self._classify_by_aspect(aspect_ratio)
         return behavior, conf, "aspect_only"
+
+    def view_problem(self, norm_kpts: np.ndarray, confident_mask: np.ndarray) -> Optional[str]:
+        """Why this view cannot show the pose, or None when it can.
+
+        'front_no_rear': no rear-leg point and no tail base is visible (dog
+            facing the camera): sit, stand and lie look alike.
+        'from_behind': the rear paws are lower in the picture than the front
+            paws, i.e. nearer the camera, or only rear paws are seen. A
+            standing dog seen from behind read "sit" (tagged frames, 2026-12-27).
+        The pose is then "unclear": never a success, keep watching."""
+        if not any(confident_mask[i] for i in _kp.REAR_POINTS):
+            return "front_no_rear"
+        rear_y = self._get_average_y(norm_kpts, list(_kp.REAR_PAWS), confident_mask)
+        front_y = self._get_average_y(norm_kpts, list(_kp.FRONT_PAWS), confident_mask)
+        if rear_y is not None and (front_y is None or rear_y - front_y >= self.config.behind_rear_paw_lower):
+            return "from_behind"
+        return None
 
     def _normalize_keypoints(self, keypoints: np.ndarray, bbox: Tuple) -> np.ndarray:
         """Normalize keypoints to 0-1 within bounding box"""

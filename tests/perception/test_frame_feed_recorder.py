@@ -213,9 +213,12 @@ check(x['mode'] == 'silent_guardian' and x['local_label'] is None and x['local_c
 Pose = namedtuple('Pose', 'keypoints detection')
 
 
-def pose_for(d, conf=0.1):
+def pose_for(d, conf=0.1, rear=True):
     k = np.zeros((24, 3), dtype=float)
     k[:, 0], k[:, 1], k[:, 2] = (d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2, conf
+    if rear:                                   # four paws on the floor: the rear of the dog is in view
+        for i in (0, 3, 6, 9):
+            k[i] = ((d.x1 + d.x2) / 2, d.y2 - 2, 0.9)
     return Pose(k, d)
 
 
@@ -228,6 +231,11 @@ check(r[0.9]['local_label'] == 'sit' and r[0.8]['local_label'] == 'lie' and r[0.
 src_ = dict(ff._sql(f"SELECT local_label, label_source FROM {ffm.TABLE}", fetch=True))
 check(set(src_.values()) == {'frame_guess'}, "a guessed label is marked frame_guess in the local table")
 check(ffm.FrameFeed.meta_for(ff.next_unsent())['label_source'] == 'frame_guess', "label_source frame_guess is sent with the upload")
+ff, root = make()
+d0 = dog(w=150, h=260)
+ff._process((FR, 0.0, T0, [d0], [], 'silent_guardian', None, [pose_for(d0, rear=False)]))
+check(rows(ff)[0]['local_label'] is None and rows(ff)[0]['local_conf'] is None,
+      "unclear view (no rear points): the frame is saved with no guess")
 ff, root = make()
 d1 = dog(w=150, h=260)
 ff._process((FR, 0.0, T0, [d1], [Beh('stand', 0.9, 0)], 'coach', None, [pose_for(d1)]))

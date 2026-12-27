@@ -51,6 +51,8 @@ REAR_PAWS = (REAR_LEFT_PAW, REAR_RIGHT_PAW)
 FRONT_ELBOWS = (FRONT_LEFT_ELBOW, FRONT_RIGHT_ELBOW)      # top of the front legs (shoulder end)
 REAR_ELBOWS = (REAR_LEFT_ELBOW, REAR_RIGHT_ELBOW)         # top of the rear legs (hip end)
 LEGS = tuple(range(0, 12))
+# Any of these visible = the rear of the dog is in view
+REAR_POINTS = (REAR_LEFT_PAW, REAR_LEFT_KNEE, REAR_LEFT_ELBOW, REAR_RIGHT_PAW, REAR_RIGHT_KNEE, REAR_RIGHT_ELBOW, TAIL_START)
 
 # Leg segments (paw-knee, knee-elbow), for limb-length checks
 LIMB_PAIRS = [

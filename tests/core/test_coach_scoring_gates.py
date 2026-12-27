@@ -178,13 +178,30 @@ _F = _json.load(open(os.path.join(os.path.dirname(__file__), 'data_owner_tagged_
 def _agree(rows):
     return sum(g.classify_still(np.array(r['kpts']), tuple(r['box']))[0] == r['tag'] for r in rows)
 _tune = [r for r in _F if r['set'] == 'tune']; _hold = [r for r in _F if r['set'] == 'holdout']
-for tag, need in (('sit', 13), ('lie', 15), ('stand', 4)):
+def _labels(rows):
+    return [g.classify_still(np.array(r['kpts']), tuple(r['box']))[0] for r in rows]
+for tag, need in (('sit', 8), ('lie', 7), ('stand', 4)):
     S = [r for r in _tune if r['tag'] == tag]
     check(_agree(S) >= need, f"tagged {tag} frames (tuning bursts): rules agree on {_agree(S)}/{len(S)} (need {need})")
-S = [r for r in _hold if r['tag'] == 'sit']
-check(_agree(S) == len(S), f"tagged sit frames (held-out burst): rules agree on {_agree(S)}/{len(S)}")
+_wrong = [(r['tag'], l) for r, l in zip(_F, _labels(_F)) if l not in (r['tag'], 'unclear')]
+check(len(_wrong) <= 1, f"tagged frames given a WRONG pose (not 'unclear'): {len(_wrong)} of {len(_F)} {_wrong}")
 S = [r for r in _hold if r['tag'] == 'stand']
-print(f"NOTE  held-out stand burst (dog seen from behind): rules agree on {_agree(S)}/{len(S)} - known miss, not asserted")
+check(set(_labels(S)) == {'unclear'}, "held-out stand burst (dog seen from behind) is 'unclear', not 'sit'")
+S = [r for r in _hold if r['tag'] == 'sit']
+check(set(_labels(S)) <= {'sit', 'unclear'}, f"held-out sit burst: only sit or unclear ({_labels(S).count('sit')} sit, {_labels(S).count('unclear')} unclear)")
+
+# Unclear views never give a pose
+_front = _standing_dog()
+for i in KP.REAR_POINTS:
+    _front[i, 2] = 0.05
+check(g.classify_still(_front, bb)[::2] == ('unclear', 'front_no_rear'), "dog facing the camera with no rear points -> unclear")
+_behind = _standing_dog()
+for i in KP.REAR_PAWS:
+    _behind[i, 1] = 378.0                      # rear paws lower in the picture than the front paws
+for i in KP.FRONT_PAWS:
+    _behind[i, 1] = 350.0
+check(g.classify_still(_behind, bb)[::2] == ('unclear', 'from_behind'), "dog seen from behind -> unclear")
+check(g.classify(_behind, bb, 'unclear_test')[0] == 'unclear', "the live classify() path gives unclear too")
 
 # The LSTM never decides sit / lie / stand alone.
 import types as _types  # noqa: E402
@@ -195,6 +212,9 @@ b, c, m = _AI._rules_must_agree(_me, _pose, 'lie', 0.98)
 check(b == 'stand' and m.startswith('geometric_overrules_lstm') and c < 0.98, f"LSTM 'lie' 0.98 on a standing dog is overruled by the rules ({b} {c:.2f} {m})")
 b, c, m = _AI._rules_must_agree(_me, _pose, 'stand', 0.91)
 check((b, c, m) == ('stand', 0.91, 'lstm'), "LSTM label stands when the rules give the same one")
+_pose_front = _types.SimpleNamespace(keypoints=_front, detection=_pose.detection)
+b, c, m = _AI._rules_must_agree(_me, _pose_front, 'sit', 0.97)
+check(b == 'unclear' and c == 0.0, f"LSTM 'sit' 0.97 on an unclear view stays unclear ({b} {m})")
 
 BOX = (100.0, 100.0, 400.0, 400.0)
 

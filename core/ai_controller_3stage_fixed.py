@@ -852,6 +852,8 @@ class AI3StageControllerFixed:
         d = pose.detection
         geo_b, geo_c, geo_m = self.geometric_classifier.classify_still(
             pose.keypoints, (d.x1, d.y1, d.x2, d.y2))
+        if geo_b == "unclear":
+            return "unclear", 0.0, f"unclear_{geo_m}"
         if geo_b == lstm_behavior:
             return lstm_behavior, lstm_prob, "lstm"
         logger.debug(f"Dog {dog_idx}: LSTM {lstm_behavior}@{lstm_prob:.2f} overruled by rules "
@@ -1075,7 +1077,11 @@ class AI3StageControllerFixed:
                         )
 
                         # Only use geometric if it gives reasonable confidence
-                        if geo_conf > 0.5:
+                        if geo_behavior == "unclear":
+                            behavior_name = "unclear"
+                            max_prob = 0.0
+                            classification_method = f"unclear_{geo_method}"
+                        elif geo_conf > 0.5:
                             behavior_name = geo_behavior
                             max_prob = geo_conf
                             classification_method = f"geometric_{geo_method}"
@@ -1122,6 +1128,18 @@ class AI3StageControllerFixed:
                         and dog_idx < len(current_poses) and current_poses[dog_idx] is not None):
                     behavior_name, max_prob, classification_method = self._rules_must_agree(
                         current_poses[dog_idx], behavior_name, max_prob, dog_idx)
+
+                # An unclear view (dog facing the camera with no rear points,
+                # or seen from behind) is not a pose: report nothing for this
+                # frame, so nothing can score, and keep watching.
+                if behavior_name == "unclear":
+                    self._unclear_count = getattr(self, '_unclear_count', 0) + 1
+                    _now = time.time()
+                    if _now - getattr(self, '_unclear_logged', 0.0) >= 5.0:
+                        logger.info(f"Pose unclear ({classification_method}): no sit/lie/stand reported "
+                                    f"({self._unclear_count} frames so far)")
+                        self._unclear_logged = _now
+                    continue
 
                 if behavior_name is not None:
                     if behavior_name != "spin":

@@ -524,12 +524,9 @@ class FrameFeed:
             import numpy as np
             geo, kpts = self._geo, np.asarray(pose.keypoints, dtype=float)
             bbox = (det.x1, det.y1, det.x2, det.y2)
-            aspect = max(det.y2 - det.y1, 1) / max(det.x2 - det.x1, 1)
-            mask = kpts[:, 2] >= geo.config.min_keypoint_conf
-            if int(mask.sum()) >= geo.config.high_conf_keypoints:
-                label, conf = geo._classify_with_keypoints(geo._normalize_keypoints(kpts, bbox), aspect, mask)
-            else:
-                label, conf = geo._classify_by_aspect(aspect)
+            label, conf, _how = geo.classify_still(kpts, bbox)
+            if label == 'unclear':               # the view cannot show the pose: no guess
+                return None, None
             return str(label), float(conf)
         except Exception as e:
             logger.debug(f"[FF] frame guess: {e}")
