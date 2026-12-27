@@ -40,16 +40,21 @@ class GeometricConfig:
     # - Side-view lying dog: aspect < 0.6 (flat/wide)
     # - Sitting dog: aspect > 1.15 (tall)
     # - Standing dog: fills the gap
-    sit_min_aspect: float = 1.15      # Sitting dogs are tall (raised from 1.05)
+    sit_min_aspect: float = 1.30      # was 1.15: a camera-facing lying dog measured 1.15-1.25, sitting 1.37+
     sit_max_aspect: float = 3.0       # Very tall when sitting upright
-    stand_min_aspect: float = 0.95    # Standing - narrowed range
-    stand_max_aspect: float = 1.15    # Up to sit threshold
-    lie_max_aspect: float = 0.95      # RAISED from 0.75 - front-facing sphinx pose is ~0.9
+    stand_min_aspect: float = 1.05    # aspect-only fallback: 'undecided' band, never accepted
+    stand_max_aspect: float = 1.30    # up to the sit threshold
+    lie_max_aspect: float = 1.05      # box wider than tall, or nearly square
 
     # Keypoint position thresholds (normalized 0-1 within bbox)
     sit_head_max_y: float = 0.35      # Head should be in top 35% when sitting
     stand_head_max_y: float = 0.4     # Head in top 40% when standing
     lie_head_min_y: float = 0.3       # Head can be lower when lying
+
+    # Rump height above the rear paws (box heights), from tagged frames 2026-12-27
+    stand_rump_min_h: float = 0.50    # at or above: standing
+    sit_rump_min_h: float = 0.20      # between this and stand_rump_min_h: sitting
+    stand_back_level_min: float = 0.20  # tail base this far above the front elbows: standing
 
     # Paw position thresholds for cross detection
     cross_paw_max_distance: float = 0.15  # Paws within 15% of bbox width
@@ -148,6 +153,22 @@ class GeometricClassifier:
         behavior, conf = self._classify_by_aspect(aspect_ratio)
         return behavior, conf, "aspect_only"
 
+    def classify_still(self, keypoints: np.ndarray, bbox: Tuple) -> Tuple[str, float, str]:
+        """sit / stand / lie for ONE frame, with no spin check and no history
+        (so it can be called from any thread, for any dog, without disturbing
+        the live classifier). -> (behavior, confidence, 'geometric' | 'aspect_only')."""
+        x1, y1, x2, y2 = bbox
+        aspect_ratio = max(y2 - y1, 1) / max(x2 - x1, 1)
+        keypoints = np.asarray(keypoints, dtype=float)
+        if keypoints.ndim == 2 and keypoints.shape[1] >= 3:
+            confident_mask = keypoints[:, 2] >= self.config.min_keypoint_conf
+            if int(np.sum(confident_mask)) >= self.config.high_conf_keypoints:
+                behavior, conf = self._classify_with_keypoints(
+                    self._normalize_keypoints(keypoints, bbox), aspect_ratio, confident_mask)
+                return behavior, conf, "geometric"
+        behavior, conf = self._classify_by_aspect(aspect_ratio)
+        return behavior, conf, "aspect_only"
+
     def _normalize_keypoints(self, keypoints: np.ndarray, bbox: Tuple) -> np.ndarray:
         """Normalize keypoints to 0-1 within bounding box"""
         x1, y1, x2, y2 = bbox
@@ -165,7 +186,7 @@ class GeometricClassifier:
         cfg = self.config
 
         # Get head position (average of nose, eyes, ears if confident)
-        head_indices = [self.NOSE, self.LEFT_EYE, self.RIGHT_EYE, self.LEFT_EAR, self.RIGHT_EAR]
+        head_indices = list(_kp.HEAD)
         head_y = self._get_average_y(norm_kpts, head_indices, confident_mask)
 
         # Get front paw positions
@@ -180,51 +201,48 @@ class GeometricClassifier:
         # Get back paw positions
         back_paw_y = self._get_average_y(norm_kpts, [self.LEFT_ANKLE, self.RIGHT_ANKLE], confident_mask)
 
+        # Two measures of a raised rump, both in box heights, from the owner's
+        # tagged frames of 2026-12-27 (tuning bursts only):
+        #   rump_h     = tail base (12) above the rear paws   stand 0.57-0.66, sit 0.34-0.42
+        #   back_level = tail base above the front elbows     stand 0.34-0.39, sit -0.01-0.09
+        # The second one still works when the rear paws are hidden or misplaced.
+        tail_y = norm_kpts[self.TAIL_BASE][1] if confident_mask[self.TAIL_BASE] else None
+        front_elbow_y = self._get_average_y(norm_kpts, [self.LEFT_SHOULDER, self.RIGHT_SHOULDER], confident_mask)
+        rump_h = (back_paw_y - tail_y) if (tail_y is not None and back_paw_y is not None) else None
+        back_level = (front_elbow_y - tail_y) if (tail_y is not None and front_elbow_y is not None) else None
+        rump_up = ((rump_h is not None and rump_h >= cfg.stand_rump_min_h)
+                   or (back_level is not None and back_level >= cfg.stand_back_level_min))
+
         scores = {
             "sit": 0.0,
             "stand": 0.0,
             "lie": 0.0,
-            # "cross" REMOVED - unreliable detection, dogs don't cross paws reliably
         }
 
-        # --- SIT detection ---
-        # Tall aspect, head at top, body compact
+        # --- SIT: tall box, head at the top, rump low but off the floor ---
         if cfg.sit_min_aspect <= aspect_ratio <= cfg.sit_max_aspect:
             scores["sit"] += 0.4
         if head_y is not None and head_y < cfg.sit_head_max_y:
             scores["sit"] += 0.3
-        # Sitting dogs have paws in front, roughly same Y as body center
-        if body_y is not None and back_paw_y is not None:
-            if abs(body_y - back_paw_y) < 0.3:  # Back paws close to body (tucked)
-                scores["sit"] += 0.2
+        if not rump_up and rump_h is not None and rump_h >= cfg.sit_rump_min_h:
+            scores["sit"] += 0.4
 
-        # --- STAND detection ---
-        # Wide aspect, legs below body
-        # Require STRONG keypoint evidence for stand — aspect alone is ambiguous
-        if cfg.stand_min_aspect <= aspect_ratio <= cfg.stand_max_aspect:
-            scores["stand"] += 0.3  # Reduced from 0.4 — stand is the "maybe" zone
-        if head_y is not None and head_y < cfg.stand_head_max_y:
-            scores["stand"] += 0.2
-        # Standing dogs MUST have paws at bottom of bbox — this is the key differentiator
-        if back_paw_y is not None and back_paw_y > 0.7:
-            scores["stand"] += 0.35  # Increased — paw position is strong evidence
+        # --- STAND: rump raised. Box shape says nothing about stand (tagged
+        # standing frames ran from 0.79 to 1.22). ---
+        if rump_up:
+            scores["stand"] += 0.6
+            if head_y is not None and head_y < cfg.stand_head_max_y:
+                scores["stand"] += 0.2
 
-        # --- LIE detection ---
-        # Very wide/flat aspect, body spread out
-        # EXTENDED range: front-facing sphinx pose can have aspect up to 1.05
-        if aspect_ratio < cfg.lie_max_aspect:
-            scores["lie"] += 0.5
-        elif aspect_ratio < 1.05:
-            # Borderline zone (0.95-1.05): give partial lie credit
-            # Front-facing lying dogs often land here
-            scores["lie"] += 0.3
-        if head_y is not None and head_y > cfg.lie_head_min_y:
-            scores["lie"] += 0.2
-        # Lying dogs have body low in frame
-        if body_y is not None and body_y > 0.4:
-            scores["lie"] += 0.2
-
-        # CROSS detection REMOVED - unreliable, dogs don't cross paws on command reliably
+        # --- LIE: box wider than tall, or (dog facing the camera, sphinx
+        # pose) a box only a little taller than wide. A raised rump rules it out. ---
+        if not rump_up:
+            if aspect_ratio < cfg.lie_max_aspect:
+                scores["lie"] += 0.55
+            elif aspect_ratio < cfg.sit_min_aspect and rump_h is None:
+                scores["lie"] += 0.55
+            if head_y is not None and head_y > cfg.lie_head_min_y:
+                scores["lie"] += 0.2
 
         # Find best match
         best_behavior = max(scores.keys(), key=lambda k: scores[k])
@@ -255,7 +273,7 @@ class GeometricClassifier:
             return "lie", 0.60
         elif aspect_ratio >= cfg.sit_min_aspect:
             # Higher aspect = more confident it's sitting
-            conf = 0.80 if aspect_ratio > 1.3 else 0.70
+            conf = 0.80 if aspect_ratio > 1.45 else 0.70
             return "sit", conf
         else:
             # Narrow middle range = standing (lower confidence)

@@ -171,16 +171,9 @@ class AI3StageControllerFixed:
         # - Front-facing lying dog (sphinx pose): aspect ~0.8-0.95 (nearly square)
         # - Sitting dog: aspect > 1.15 (taller than wide)
         # - Standing dog: aspect 0.95-1.15 (roughly square)
-        geo_config = GeometricConfig(
-            sit_min_aspect=1.15,       # Sitting dogs are tall (raised from 1.05)
-            sit_max_aspect=3.0,        # Very tall when sitting upright
-            stand_min_aspect=1.05,     # RAISED from 0.95 — narrows stand range, reduces lie/stand confusion
-            stand_max_aspect=1.15,     # Up to sit threshold
-            lie_max_aspect=1.05,       # RAISED from 0.95 — front-facing sphinx can be nearly square
-            cross_paw_max_distance=0.18,  # Kept but cross detection disabled
-            min_keypoint_conf=0.25,
-            high_conf_keypoints=8,
-        )
+        # Thresholds live in GeometricConfig's defaults (one place), re-checked
+        # 2026-12-27 against owner-tagged frames after the keypoint map fix.
+        geo_config = GeometricConfig()
         self.geometric_classifier = get_geometric_classifier(geo_config)
         self._use_geometric_fallback = True  # Enable geometric fallback
         self._geometric_confidence_threshold = 0.6  # Use geometric if LSTM below this
@@ -853,6 +846,18 @@ class AI3StageControllerFixed:
             logger.error(f"Stage 3 behavior error: {e}")
             return behaviors
 
+    def _rules_must_agree(self, pose, lstm_behavior: str, lstm_prob: float, dog_idx: int = 0):
+        """-> (behavior, confidence, method). The LSTM's sit / lie / stand is
+        kept only when the keypoint rules say the same; else the rules win."""
+        d = pose.detection
+        geo_b, geo_c, geo_m = self.geometric_classifier.classify_still(
+            pose.keypoints, (d.x1, d.y1, d.x2, d.y2))
+        if geo_b == lstm_behavior:
+            return lstm_behavior, lstm_prob, "lstm"
+        logger.debug(f"Dog {dog_idx}: LSTM {lstm_behavior}@{lstm_prob:.2f} overruled by rules "
+                     f"{geo_b}@{geo_c:.2f} ({geo_m})")
+        return geo_b, geo_c, f"geometric_overrules_lstm_{geo_m}"
+
     def _analyze_with_torchscript(self, current_poses: List[PoseKeypoints], frame: np.ndarray = None) -> List[BehaviorResult]:
         """Analyze behavior using TorchScript temporal model with pose validation"""
         behaviors = []
@@ -1109,6 +1114,15 @@ class AI3StageControllerFixed:
                             classification_method = f"geometric_sit_override_{_geo_m}"
 
                 # Process the behavior if we have one
+                # The LSTM may not decide sit / lie / stand alone (it called
+                # every owner-tagged frame of 2026-12-27 wrong). Its label
+                # stands only when the keypoint rules give the same one;
+                # otherwise the rules' label is used. Applies to every mode.
+                if (classification_method == "lstm" and behavior_name in ("stand", "sit", "lie")
+                        and dog_idx < len(current_poses) and current_poses[dog_idx] is not None):
+                    behavior_name, max_prob, classification_method = self._rules_must_agree(
+                        current_poses[dog_idx], behavior_name, max_prob, dog_idx)
+
                 if behavior_name is not None:
                     if behavior_name != "spin":
                         self._lstm_spin_streak.pop(dog_idx, None)

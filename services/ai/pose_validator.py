@@ -95,8 +95,8 @@ class PoseValidator:
     # Keypoint groups for validation
     FRONT_LEG_KEYPOINTS = [0, 1, 2, 6, 7, 8]     # front paws, knees, elbows
     BACK_LEG_KEYPOINTS = [3, 4, 5, 9, 10, 11]    # rear paws, knees, elbows
-    HEAD_KEYPOINTS = [16, 17, 20, 21, 14, 15, 18, 19]   # nose, chin, eyes, ears
-    BODY_KEYPOINTS = [12, 13, 22, 23]            # tail, withers, throat
+    HEAD_KEYPOINTS = list(_kp.HEAD)              # nose, chin, ears (eyes are never output)
+    BODY_KEYPOINTS = [12, 13]                    # tail (withers / throat are never output)
 
     # Leg segments for the limb-length check
     LIMB_PAIRS = _kp.LIMB_PAIRS

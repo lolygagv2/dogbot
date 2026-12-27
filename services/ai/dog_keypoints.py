@@ -39,8 +39,13 @@ KEYPOINT_NAMES = {
     22: 'withers', 23: 'throat',
 }
 
-HEAD = (NOSE, LEFT_EYE, RIGHT_EYE, LEFT_EAR_BASE, RIGHT_EAR_BASE)
-FACE = (NOSE, LEFT_EYE, RIGHT_EYE)
+# Points 20-23 (eyes, withers, throat) exist in the layout but dogpose_14
+# never outputs them: on 462 saved frames of 2026-12-27 their confidence was
+# at most 0.11 (median 0.02). Do not build a rule on them.
+NEVER_SEEN = (LEFT_EYE, RIGHT_EYE, WITHERS, THROAT)
+
+HEAD = (NOSE, CHIN, LEFT_EAR_BASE, RIGHT_EAR_BASE, LEFT_EAR_TIP, RIGHT_EAR_TIP)
+FACE = (NOSE, CHIN)
 FRONT_PAWS = (FRONT_LEFT_PAW, FRONT_RIGHT_PAW)
 REAR_PAWS = (REAR_LEFT_PAW, REAR_RIGHT_PAW)
 FRONT_ELBOWS = (FRONT_LEFT_ELBOW, FRONT_RIGHT_ELBOW)      # top of the front legs (shoulder end)

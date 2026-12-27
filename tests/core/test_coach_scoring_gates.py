@@ -166,14 +166,35 @@ def _standing_dog():
 
 
 g = _G()
-bb = (100.0, 100.0, 370.0, 380.0)                     # aspect 1.04 (three-quarter view)
-kk = _standing_dog()
-mask = kk[:, 2] >= g.config.min_keypoint_conf
-lab, conf = g._classify_with_keypoints(g._normalize_keypoints(kk, bb), 280 / 270, mask)
-head_y = g._get_average_y(g._normalize_keypoints(kk, bb), [g.NOSE, g.LEFT_EYE, g.RIGHT_EYE, g.LEFT_EAR, g.RIGHT_EAR], mask)
-paw_y = g._get_average_y(g._normalize_keypoints(kk, bb), [g.LEFT_ANKLE, g.RIGHT_ANKLE], mask)
-check(head_y < 0.2 and paw_y > 0.9, f"the rules read the head at the top ({head_y:.2f}) and the rear paws at the bottom ({paw_y:.2f})")
-check(lab == 'stand', f"a standing dog with paws on the floor is not 'lie' ({lab} {conf:.2f})")
+bb = (100.0, 100.0, 370.0, 380.0)
+lab, conf, how = g.classify_still(_standing_dog(), bb)
+check(lab == 'stand' and how == 'geometric', f"a standing dog (rump high above the rear paws) reads stand ({lab} {conf:.2f})")
+check(all(KP.NEVER_SEEN[i] in (20, 21, 22, 23) for i in range(4)) and not set(KP.HEAD) & set(KP.NEVER_SEEN)
+      and not set(KP.FACE) & set(KP.NEVER_SEEN), "no rule group uses the four points the model never outputs")
+
+# Real pictures: the owner's tagged frames of 2026-12-27 (keypoints from dogpose_14, stored).
+import json as _json  # noqa: E402
+_F = _json.load(open(os.path.join(os.path.dirname(__file__), 'data_owner_tagged_keypoints_2026_12_27.json')))
+def _agree(rows):
+    return sum(g.classify_still(np.array(r['kpts']), tuple(r['box']))[0] == r['tag'] for r in rows)
+_tune = [r for r in _F if r['set'] == 'tune']; _hold = [r for r in _F if r['set'] == 'holdout']
+for tag, need in (('sit', 13), ('lie', 15), ('stand', 4)):
+    S = [r for r in _tune if r['tag'] == tag]
+    check(_agree(S) >= need, f"tagged {tag} frames (tuning bursts): rules agree on {_agree(S)}/{len(S)} (need {need})")
+S = [r for r in _hold if r['tag'] == 'sit']
+check(_agree(S) == len(S), f"tagged sit frames (held-out burst): rules agree on {_agree(S)}/{len(S)}")
+S = [r for r in _hold if r['tag'] == 'stand']
+print(f"NOTE  held-out stand burst (dog seen from behind): rules agree on {_agree(S)}/{len(S)} - known miss, not asserted")
+
+# The LSTM never decides sit / lie / stand alone.
+import types as _types  # noqa: E402
+from core.ai_controller_3stage_fixed import AI3StageControllerFixed as _AI  # noqa: E402
+_me = _types.SimpleNamespace(geometric_classifier=g)
+_pose = _types.SimpleNamespace(keypoints=_standing_dog(), detection=_types.SimpleNamespace(x1=bb[0], y1=bb[1], x2=bb[2], y2=bb[3]))
+b, c, m = _AI._rules_must_agree(_me, _pose, 'lie', 0.98)
+check(b == 'stand' and m.startswith('geometric_overrules_lstm') and c < 0.98, f"LSTM 'lie' 0.98 on a standing dog is overruled by the rules ({b} {c:.2f} {m})")
+b, c, m = _AI._rules_must_agree(_me, _pose, 'stand', 0.91)
+check((b, c, m) == ('stand', 0.91, 'lstm'), "LSTM label stands when the rules give the same one")
 
 BOX = (100.0, 100.0, 400.0, 400.0)
 

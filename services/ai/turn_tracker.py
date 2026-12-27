@@ -28,15 +28,19 @@ from services.ai import dog_keypoints as _kp
 TURN_WINDOW_S = 4.0        # one full turn must fit in this
 SIDE_MIN_FRAC = 0.18       # |front.x - back.x| / box width to count as side-on
 KP_MIN_CONF = 0.30
-FACE_VISIBLE_CONF = 0.50   # mean nose/eye confidence above this: facing the camera
+FACE_VISIBLE_CONF = 0.50   # mean nose/chin confidence above this: facing the camera
 FORGET_S = 6.0
 
 # dogpose_14 keypoint order: services/ai/dog_keypoints.py
-FRONT_KPS = (_kp.WITHERS, _kp.THROAT)         # shoulder end of the body
-BACK_KPS = (_kp.TAIL_START,)                  # rump end of the body
-BACK_FALLBACK_KPS = _kp.REAR_ELBOWS           # tail hidden: the tops of the rear legs
+# Body axis = front of the body -> tail base (12). The withers (22) were the
+# intended front point, but dogpose_14 never outputs them (see NEVER_SEEN in
+# dog_keypoints.py), so the tops of the front legs (2, 8) stand in, and the
+# tops of the rear legs (5, 11) when the tail base is hidden. The head is not
+# used: a head that turns must not look like a body that turns.
+FRONT_KPS = (_kp.WITHERS,) + _kp.FRONT_ELBOWS
+BACK_KPS = (_kp.TAIL_START,)
+BACK_FALLBACK_KPS = _kp.REAR_ELBOWS
 FACE_KPS = _kp.FACE
-HEAD_KPS = _kp.HEAD                           # nose, eyes, ear bases
 
 
 def _mean_x(kpts: np.ndarray, idxs) -> Optional[float]:
@@ -45,13 +49,11 @@ def _mean_x(kpts: np.ndarray, idxs) -> Optional[float]:
 
 
 def body_axis(kpts: np.ndarray, bbox) -> Optional[float]:
-    """Front-minus-back x offset as a fraction of the box width, or None when
-    the shoulders or the rump cannot be seen."""
+    """Front-of-body minus tail-base x offset as a fraction of the box
+    width, or None when either end cannot be seen."""
     if kpts is None or len(kpts) < 24 or kpts.shape[1] < 3:
         return None
     front, back = _mean_x(kpts, FRONT_KPS), _mean_x(kpts, BACK_KPS)
-    if front is None:
-        front = _mean_x(kpts, HEAD_KPS)       # shoulders hidden: the head stands in for them
     if back is None:
         back = _mean_x(kpts, BACK_FALLBACK_KPS)
     if front is None or back is None:
