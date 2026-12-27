@@ -147,6 +147,99 @@ try:
     check(i3['source'] == 'detection_loop' and i3['frames_saved'] == 5 and sum(1 for r in r3 if r['box_w']) == 5,
           "falls back to the detection loop's frames, boxes matched by time")
 
+    print("short exposure during a spin clip")
+
+    class ExpCamera(FakeCamera):
+        """Applies set_controls like the sensor: fixed values, or auto again."""
+        camera_controls = {'AnalogueGain': (1.0, 16.0, None)}
+
+        def __init__(self):
+            self.exp, self.gain, self.sent, self.stuck = 32876, 4.4, [], False
+
+        def set_controls(self, c):
+            self.sent.append(dict(c))
+            if c.get('AeEnable') is False:
+                self.exp, self.gain = c['ExposureTime'], c['AnalogueGain']
+            elif c.get('AeEnable') is True and not self.stuck:
+                self.exp, self.gain = 32876, 4.4
+
+        def frame(self):
+            r = FakeRequest(base, 0)
+            r.get_metadata = lambda: {'SensorTimestamp': base, 'ExposureTime': self.exp,
+                                      'FrameDuration': 33327, 'AnalogueGain': self.gain}
+            self.post_callback(r)
+
+    sc._setting = lambda key, default: default
+    cam2 = ExpCamera()
+    rec5 = sc.SpinClip(root=tmp, keep=20)
+    rec5.hook_camera(cam2)
+    again = []
+    rec5.after_restore = lambda: again.append(1)
+    cam2.frame()
+    check(rec5._normal == {'exposure_us': 32876, 'gain': 4.4} and not cam2.sent, "the normal exposure is remembered; nothing is changed outside a clip")
+    rec5.begin('sit', 'd', 'Elsa', 1)
+    check(not cam2.sent, "sit, lie down and come never touch the exposure")
+    rec5.begin('spin', 'dog_0', 'Elsa', 1)
+    check(cam2.sent == [{'AeEnable': False, 'ExposureTime': 8333, 'AnalogueGain': 16.0}],
+          "spin cue: 8.3 ms fixed, gain raised to the sensor's limit of 16 (17.4 would be needed)")
+    check(rec5.last_exposure['light_kept'] == 0.92, "the clip notes how much light is kept (0.92)")
+    for i in range(5):
+        cam2.frame()
+    done5 = rec5.end('timeout')
+    check(cam2.sent[-1] == {'AeEnable': True} and again == [1] and rec5._exp is None,
+          "end of the cue: automatic exposure asked for again, saved calibration re-applied")
+    cam2.frame()
+    check(rec5._check is None and rec5.last_exposure.get('back_us') == 32876, "the next frames confirm the normal exposure is back")
+    rec5.wait_idle()
+    info5 = json.load(open(Path(done5['folder']) / 'clip.json'))
+    check(info5['exposure_us']['median'] == 8333 and info5['exposure_asked']['asked_us'] == 8333,
+          "the clip's own frames show the short exposure")
+
+    rec5.begin('spin', 'dog_0', 'Elsa', 1)
+    n = len(cam2.sent)
+    rec5.guard(coach_mode=True)
+    check(len(cam2.sent) == n and rec5.active, "while the cue runs in Coach the guard leaves it alone")
+    rec5.guard(coach_mode=False)
+    check(not rec5.active and cam2.sent[-1] == {'AeEnable': True}, "Coach left mid-cue: clip closed, normal exposure back")
+    rec5.begin('spin', 'dog_0', 'Elsa', 1)
+    rec5._clip = None                                    # cue cancelled without an end
+    rec5.guard(coach_mode=True)
+    check(rec5._exp is None and cam2.sent[-1] == {'AeEnable': True}, "cue cancelled without an end: the guard puts it back")
+    rec5.begin('spin', 'dog_0', 'Elsa', 1)
+    rec5._clip['t_cue'] -= sc.MAX_CLIP_S + 1
+    rec5.guard(coach_mode=True)
+    check(not rec5.active and rec5._exp is None, f"a cue that never ends: back to normal after {sc.MAX_CLIP_S:.0f} s")
+    rec5.begin('spin', 'test', 'test', 0, test=True, exposure_us=10000)
+    rec5.guard(coach_mode=False)
+    check(rec5.active and cam2.sent[-1]['ExposureTime'] == 10000, "a test clip may run outside Coach, with its own exposure")
+    cam2.stuck = True
+    rec5.end('test')
+    rec5._check['t'] -= sc.RESTORE_CHECK_S + 0.1
+    n = sum(1 for c in cam2.sent if c == {'AeEnable': True})
+    cam2.frame()
+    check(sum(1 for c in cam2.sent if c == {'AeEnable': True}) == n + 1, "exposure did not come back: it is asked for again")
+    cam2.stuck = False
+    cam2.set_controls({'AeEnable': True})
+    cam2.frame()
+    check(rec5._check is None and rec5.last_exposure.get('back_us') == 32876, "and confirmed once it does")
+    cam2.exp, cam2.gain = 5000, 1.5                      # bright room
+    rec5._normal_t = 0
+    cam2.frame()
+    n = len(cam2.sent)
+    rec5.begin('spin', 'dog_0', 'Elsa', 1)
+    check(len(cam2.sent) == n and rec5.last_exposure['changed'] is False, "already shorter than 8.3 ms (bright room): left alone")
+    rec5.end('timeout')
+    sc._setting = lambda key, default: 0 if key == sc.EXPOSURE_KEY else default
+    cam2.exp, cam2.gain = 32876, 4.4
+    rec5._normal_t = 0
+    cam2.frame()
+    n = len(cam2.sent)
+    rec5.begin('spin', 'dog_0', 'Elsa', 1)
+    check(len(cam2.sent) == n and rec5.active, "setting 0: frames are still saved, exposure untouched")
+    rec5.end('timeout')
+    rec5.wait_idle()
+    sc._setting = lambda key, default: default
+
     print("keeping the last 20")
     for p in list(tmp.iterdir()):
         shutil.rmtree(p)

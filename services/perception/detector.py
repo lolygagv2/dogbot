@@ -517,7 +517,9 @@ class DetectorService:
                 sc = _get_spin_clip()
                 if sc._hooked is not self.camera:
                     sc.hook_camera(self.camera)
+                    sc.after_restore = self._apply_saved_calibration
                 sc.rotate_code = rotate_code
+                sc.guard(self.state.get_mode() == SystemMode.COACH)   # never leave the short exposure on
                 if sc.active and sc._hooked is None:
                     sc.offer_loop_frame(self._last_frame, self._last_frame_time)
             except Exception:

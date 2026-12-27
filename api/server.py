@@ -2112,6 +2112,25 @@ async def capture_photo_opencv():
 
 
 # Camera Calibration endpoints
+@app.post("/debug/spin_clip_test")
+async def debug_spin_clip_test(seconds: float = 3.0, exposure_us: Optional[int] = None):
+    """Record a short spin clip with nobody asking for a spin: checks the
+    every-frame recorder and the short exposure (and that it goes back)."""
+    import asyncio
+    from services.perception.spin_clip import get_spin_clip
+    sc = get_spin_clip()
+    if sc.active:
+        return {"success": False, "error": "a spin clip is being recorded"}
+    if sc.begin('spin', 'test', 'test', 0, test=True, exposure_us=exposure_us) is None:
+        return {"success": False, "error": "could not start a clip"}
+    await asyncio.sleep(0.5)
+    sc.mark_watching()
+    await asyncio.sleep(max(0.5, min(float(seconds), 10.0)))
+    done = sc.end('test')
+    await asyncio.sleep(2.0)
+    return {"success": True, "folder": done and done.get('folder'), "exposure": sc.last_exposure}
+
+
 @app.get("/camera/calibration")
 async def get_camera_calibration():
     """Get current camera calibration settings"""

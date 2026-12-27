@@ -312,6 +312,13 @@ class CoachingEngine:
 
         logger.info("Stopping coaching engine...")
         self.running = False
+        try:    # a spin clip left open would keep the short exposure
+            from services.perception.spin_clip import peek_spin_clip
+            sc = peek_spin_clip()
+            if sc is not None and sc.active:
+                sc.end('coach_stopped')
+        except Exception as e:
+            logger.debug(f"[COACH] spin clip end on stop failed: {e}")
 
         if self.engine_thread and self.engine_thread.is_alive():
             self.engine_thread.join(timeout=2.0)

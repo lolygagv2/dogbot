@@ -20,6 +20,16 @@ records.
       clip.json                  the cue, the result, measured frames per second
 
 The last 20 clips are kept; older ones are removed when a new clip starts.
+
+Short exposure (2026-12-27): the normal exposure is a whole frame (about
+33 ms), which smears a turning dog. While a spin clip is open the camera is
+set to a short fixed exposure (setting `spin_exposure_us`, default 8333 =
+half a 60 Hz mains cycle, so the lights make no bands; 10000 for 50 Hz;
+0 = leave the exposure alone) and the gain is raised to make up for the lost
+light, up to the sensor's limit (`spin_gain_max`, default 16). The normal
+automatic exposure is put back when the clip ends, and `guard()` (called from
+the detection loop on every frame) puts it back as well if the clip was
+abandoned, Coach left, or the first attempt did not take.
 """
 import csv
 import json
@@ -42,6 +52,21 @@ QUEUE_FRAMES = 90            # about 3 s of frames waiting for the writer
 JPEG_QUALITY = 90
 MIN_DET_CONF = 0.25
 TRICKS = ('spin',)
+
+EXPOSURE_KEY = 'spin_exposure_us'
+DEFAULT_EXPOSURE_US = 8333   # half a 60 Hz mains cycle
+GAIN_MAX_KEY = 'spin_gain_max'
+DEFAULT_GAIN_MAX = 16.0      # IMX708 analogue limit
+RESTORE_CHECK_S = 1.5        # normal exposure must be seen again within this
+
+
+def _setting(key: str, default: float) -> float:
+    try:
+        from core.store import get_store
+        v = get_store().get_setting(key)
+        return float(v) if v not in (None, '') else default
+    except Exception:
+        return default
 
 CSV_HEADER = ['frame', 'file', 'time_utc', 'seconds_from_cue', 'seconds_from_watch_start', 'phase',
               'sensor_timestamp_ns', 'exposure_us', 'frame_duration_us', 'analogue_gain',
@@ -74,6 +99,14 @@ class SpinClip:
         self._writer: Optional[threading.Thread] = None
         self._hooked = None                               # camera object carrying our hook
         self.rotate_code = None                           # cv2 rotate code, same as the video
+        # exposure
+        self.after_restore = None                         # detector: re-apply the saved calibration
+        self._exp: Optional[Dict[str, Any]] = None        # the short exposure in force
+        self._exp_lock = threading.Lock()
+        self._normal: Dict[str, Any] = {}                 # last exposure / gain seen while normal
+        self._normal_t = 0.0
+        self._check: Optional[Dict[str, Any]] = None      # waiting to see the normal exposure again
+        self.last_exposure: Dict[str, Any] = {}           # what happened last time (status / tests)
 
     # ---- camera side ---------------------------------------------------
     def hook_camera(self, camera) -> bool:
@@ -99,6 +132,10 @@ class SpinClip:
         """Camera thread, every frame. Must stay cheap and never raise."""
         clip = self._clip
         if clip is None:
+            try:
+                self._watch_exposure(request)
+            except Exception:
+                pass
             return
         try:
             now = time.time()
@@ -110,6 +147,111 @@ class SpinClip:
             clip['errors'] += 1
             if clip['errors'] == 1:
                 logger.warning(f"[SPIN-CLIP] frame hook failed: {e}")
+
+    # ---- exposure ------------------------------------------------------
+    def _watch_exposure(self, request) -> None:
+        """Camera thread, no clip open. Twice a second remember the normal
+        exposure; after a clip, check that the normal exposure came back."""
+        now = time.time()
+        chk = self._check
+        if chk is None and (self._exp is not None or now - self._normal_t < 0.5):
+            return
+        md = request.get_metadata() or {}
+        exp, gain = md.get('ExposureTime'), md.get('AnalogueGain')
+        if not exp:
+            return
+        if chk is None:
+            self._normal, self._normal_t = {'exposure_us': exp, 'gain': gain}, now
+            return
+        chk['frames'] += 1
+        if exp > chk['short_us'] * 1.5 or (chk['normal_us'] and exp >= chk['normal_us'] * 0.8):
+            self._check = None
+            self.last_exposure.update(back_us=exp, back_gain=round(gain, 2) if gain else None,
+                                      back_after_frames=chk['frames'], back_after_s=round(now - chk['t'], 2))
+            logger.info(f"[SPIN-CLIP] normal exposure is back: {exp} us, gain {gain:.2f}, "
+                        f"{chk['frames']} frames ({now - chk['t']:.2f} s) after the clip")
+        elif now - chk['t'] > RESTORE_CHECK_S * (chk['tries'] + 1):
+            chk['tries'] += 1
+            if chk['tries'] > 5:
+                self._check = None
+                self.last_exposure['back_us'] = None
+                logger.error(f"[SPIN-CLIP] exposure still {exp} us after {chk['tries']} attempts to put it back")
+                return
+            logger.warning(f"[SPIN-CLIP] exposure still {exp} us {now - chk['t']:.1f} s after the clip: putting it back again")
+            self._send_normal()
+
+    def _send_normal(self) -> bool:
+        cam = self._hooked
+        try:
+            if cam is not None:
+                cam.set_controls({'AeEnable': True})
+            if self.after_restore is not None:
+                self.after_restore()
+            return True
+        except Exception as e:
+            logger.error(f"[SPIN-CLIP] could not put the normal exposure back: {e}")
+            return False
+
+    def _short_exposure(self, exposure_us: Optional[int] = None) -> None:
+        """Just before the cue: short fixed exposure, gain raised to match."""
+        cam = self._hooked
+        want = int(exposure_us if exposure_us is not None else _setting(EXPOSURE_KEY, DEFAULT_EXPOSURE_US))
+        if cam is None or want <= 0:
+            return
+        with self._exp_lock:
+            if self._exp is not None:
+                return
+            try:
+                n_exp = self._normal.get('exposure_us') or 33000
+                n_gain = self._normal.get('gain') or 4.0
+                if want >= n_exp:                       # already that short (bright room): nothing to do
+                    self.last_exposure = {'changed': False, 'reason': f'normal exposure is already {n_exp} us'}
+                    return
+                limit = _setting(GAIN_MAX_KEY, DEFAULT_GAIN_MAX)
+                try:
+                    limit = min(limit, float(cam.camera_controls['AnalogueGain'][1]))
+                except Exception:
+                    pass
+                needed = n_gain * n_exp / want
+                gain = round(min(limit, needed), 2)
+                self._check = None
+                cam.set_controls({'AeEnable': False, 'ExposureTime': want, 'AnalogueGain': gain})
+                self._exp = {'t': time.time(), 'short_us': want, 'gain': gain, 'normal_us': n_exp}
+                self.last_exposure = {'changed': True, 'asked_us': want, 'asked_gain': gain,
+                                      'gain_needed_for_same_brightness': round(needed, 2),
+                                      'light_kept': round(min(1.0, gain / needed), 2),
+                                      'normal_us': n_exp, 'normal_gain': round(n_gain, 2)}
+                logger.info(f"[SPIN-CLIP] exposure {n_exp} -> {want} us, gain {n_gain:.2f} -> {gain} "
+                            f"(same brightness would need {needed:.1f})")
+            except Exception as e:
+                logger.warning(f"[SPIN-CLIP] could not set the short exposure: {e}")
+
+    def restore_exposure(self, why: str = 'clip ended') -> None:
+        """Put the normal automatic exposure back. Safe to call any time."""
+        with self._exp_lock:
+            exp = self._exp
+            if exp is None:
+                return
+            self._exp = None
+            self._send_normal()
+            self._check = {'t': time.time(), 'frames': 0, 'tries': 0,
+                           'short_us': exp['short_us'], 'normal_us': exp['normal_us']}
+            logger.info(f"[SPIN-CLIP] normal exposure asked for again ({why})")
+
+    def guard(self, coach_mode: bool) -> None:
+        """Detection loop, every frame, every mode. Nothing may leave the
+        short exposure on: not a cancelled cue, not Coach stopping, not a clip
+        that ran past its limit."""
+        clip = self._clip
+        if clip is not None and not clip.get('test'):
+            if not coach_mode:
+                self.end('coach_left')
+            elif time.time() - clip['t_cue'] > MAX_CLIP_S:
+                self.end('ran_too_long')
+        elif clip is not None and time.time() - clip['t_cue'] > MAX_CLIP_S:
+            self.end('ran_too_long')
+        if self._exp is not None and self._clip is None:
+            self.restore_exposure('no clip open')
 
     def offer_loop_frame(self, frame, frame_time: float) -> None:
         """Fallback for a camera without the hook: the detection loop's frames."""
@@ -153,7 +295,7 @@ class SpinClip:
 
     # ---- Coach side ----------------------------------------------------
     def begin(self, trick: str, dog_id: Optional[str], dog_name: Optional[str], attempt: int,
-              now: Optional[float] = None) -> Optional[str]:
+              now: Optional[float] = None, test: bool = False, exposure_us: Optional[int] = None) -> Optional[str]:
         """The cue is about to be spoken."""
         if trick not in TRICKS:
             return None
@@ -174,7 +316,10 @@ class SpinClip:
         self._clip = {'id': cid, 'dir': d, 'trick': trick, 'dog_id': dog_id, 'dog_name': dog_name,
                       'attempt': attempt, 't_cue': now, 't_watch': None, 't_end': None,
                       'n_seen': 0, 'dropped': 0, 'errors': 0, 'written': 0, 'boxes': [], 'rows': [],
+                      'test': test,
                       'source': 'camera_every_frame' if self._hooked is not None else 'detection_loop'}
+        self._short_exposure(exposure_us)
+        self._clip['exposure_asked'] = dict(self.last_exposure)
         if self._writer is None or not self._writer.is_alive():
             self._writer = threading.Thread(target=self._write_loop, name='SpinClipWriter', daemon=True)
             self._writer.start()
@@ -194,6 +339,7 @@ class SpinClip:
         if clip is None:
             return None
         self._clip = None
+        self.restore_exposure(f"clip ended: {result}")
         clip['t_end'] = now if now is not None else time.time()
         clip['reported'] = {'result': result, 'confidence': confidence, 'behavior': behavior}
         self._q.put((clip, None, None, None, None, None))        # end marker, may wait for room
@@ -267,6 +413,9 @@ class SpinClip:
             'frames_per_second': round((len(ts) - 1) / (ts[-1] - ts[0]), 2) if len(ts) > 1 and ts[-1] > ts[0] else None,
             'longest_gap_ms': round(max(gaps) * 1000, 1) if gaps else None,
             'exposure_us': {'min': min(exps), 'median': sorted(exps)[len(exps) // 2], 'max': max(exps)} if exps else None,
+            'exposure_asked': clip.get('exposure_asked'),
+            'frames_before_short_exposure': next((i for i, r in enumerate(rows) if r['exposure_us'] and clip.get('exposure_asked', {}).get('asked_us')
+                                                  and r['exposure_us'] <= clip['exposure_asked']['asked_us'] * 1.2), None),
             'detector_frames': len(boxes), 'detector_frames_with_dog': sum(1 for _, b in boxes if 'x' in b),
             'frames_with_detector_result': matched,
         }
