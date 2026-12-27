@@ -14,6 +14,7 @@ from typing import Optional, Dict, Any, List, Tuple
 from core.bus import get_bus, publish_vision_event
 from core.state import get_state, SystemMode
 from services.perception.frame_feed import feed_frame as _frame_feed
+from services.ai.pose_v2 import offer_frame as _pose_v2_offer
 from core.store import get_store
 
 # Dual-stream configuration (R-STREAM / work order §2B):
@@ -212,6 +213,11 @@ class DetectorService:
                 if success:
                     self.ai_initialized = True
                     self.logger.info("AI controller initialized (full pipeline)")
+                    try:    # Coach picture classifier: second model on the same chip
+                        from services.ai.pose_v2 import get_pose_v2
+                        get_pose_v2().attach(self.ai)
+                    except Exception as e:
+                        self.logger.warning(f"pose_v2 classifier not attached: {e}")
                 else:
                     self.logger.warning("AI controller init failed - WebRTC will work, no AI processing")
             except Exception as e:
@@ -1055,6 +1061,16 @@ class DetectorService:
                 ran_ai = (run_full_ai or lightweight_ai_mode) and not self._ai_paused
                 if ran_ai:
                     self._note_detections(frame, dogs)
+                    # Coach picture classifier (pose_v2): while a cue is open,
+                    # hand it this frame right after our own inference, so it
+                    # uses the chip in the gap before the next one. One
+                    # attribute test otherwise; never blocks.
+                    if current_mode == SystemMode.COACH:
+                        try:
+                            _pose_v2_offer(self._last_frame, dogs, (AI_RESOLUTION[1], AI_RESOLUTION[0]),
+                                           self._last_frame_time)
+                        except Exception:
+                            pass
                     # Frame Feed v1: hand the processed frame over by reference
                     # (main-stream frame of the same capture). One attribute
                     # test while frame_feed_enabled is false; never blocks.

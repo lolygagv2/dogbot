@@ -10,6 +10,7 @@ Stage 3: Behavior Analysis (CPU) - temporal keypoint analysis
 import numpy as np
 import cv2
 import time
+import threading
 import logging
 import json
 import torch
@@ -85,6 +86,10 @@ class AI3StageControllerFixed:
         self.config_path = config_path
         self.config = None
 
+        # One network at a time on the chip: the detector's inference and the
+        # Coach picture classifier (services/ai/pose_v2.py) take turns here.
+        self.chip_lock = threading.Lock()
+        self.aux_release_hooks = []      # called before the VDevice is released
         # VDevice for model loading
         self.vdevice = None
         self.model_loaded = False
@@ -503,7 +508,7 @@ class AI3StageControllerFixed:
 
             try:
                 _t0 = time.perf_counter()
-                with self.active_network_group.activate(self.active_network_group_params):
+                with self.chip_lock, self.active_network_group.activate(self.active_network_group_params):
                     with hpf.InferVStreams(self.active_network_group,
                                           self.active_input_vstreams_params,
                                           self.active_output_vstreams_params) as infer_pipeline:
@@ -1322,6 +1327,12 @@ class AI3StageControllerFixed:
         D3. The TorchScript behavior model stays in RAM so wake is quick."""
         import gc
         self.model_loaded = False            # inference refuses from here on
+        with self.chip_lock:                 # wait for a running inference, then let go
+            for hook in self.aux_release_hooks:
+                try:
+                    hook()
+                except Exception as e:
+                    logger.warning(f"aux release hook: {e}")
         try:
             self.active_network_group = None
             self.active_network_group_params = None
@@ -1368,7 +1379,7 @@ class AI3StageControllerFixed:
             img = cv2.resize(frame, self.input_size)
             input_name = list(self.active_input_vstreams_params.keys())[0]
             data = {input_name: np.expand_dims(img, axis=0).astype(np.uint8)}
-            with self.active_network_group.activate(self.active_network_group_params):
+            with self.chip_lock, self.active_network_group.activate(self.active_network_group_params):
                 with hpf.InferVStreams(self.active_network_group,
                                        self.active_input_vstreams_params,
                                        self.active_output_vstreams_params) as pipe:

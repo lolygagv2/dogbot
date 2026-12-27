@@ -816,6 +816,7 @@ class CoachingEngine:
                 _ff_burst('cue', cue=trick)
             except Exception:
                 pass
+            self._pose_v2_begin(trick, trick_rules)
             self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # CRITICAL: Reset behavior tracking AFTER audio finishes
@@ -849,6 +850,7 @@ class CoachingEngine:
             logger.debug(f"Listening for barks (speak trick) from {self._listening_started_at:.3f}...")
 
         self.current_session.command_time = time.time()
+        self._pose_v2_watching()
 
         # Spec cue_issued event; id becomes training_attempt.cue_event_id
         try:
@@ -873,6 +875,7 @@ class CoachingEngine:
         s = self.current_session
         if not s:
             return
+        self._pose_v2_end(result, confidence, behavior)
         try:
             from services.cloud.behavior_events import publish_trick_attempt
             publish_trick_attempt('coach', s.trick_requested, result, confidence=confidence,
@@ -880,6 +883,58 @@ class CoachingEngine:
                                   behavior=behavior)
         except Exception as e:
             logger.debug(f"[COACH] trick_attempt publish failed: {e}")
+
+    # ---- pose_v2 picture classifier (services/ai/pose_v2.py) -----------
+    def _pose_v2_begin(self, trick: str, trick_rules: Dict[str, Any]) -> None:
+        """The cue is about to be spoken: the classifier starts taking notes."""
+        try:
+            from services.ai.pose_v2 import peek_pose_v2
+            pv, s = peek_pose_v2(), self.current_session
+            if pv is not None and s is not None and trick != 'speak':
+                pv.begin_cue(trick, s.dog_id, s.dog_name, s.attempt, trick_rules.get('required_behavior'))
+        except Exception as e:
+            logger.debug(f"[COACH] pose_v2 begin failed: {e}")
+
+    def _pose_v2_watching(self) -> None:
+        try:
+            from services.ai.pose_v2 import peek_pose_v2
+            pv, s = peek_pose_v2(), self.current_session
+            if pv is not None and s is not None and s.trick_requested != 'speak':
+                if pv._cue is None:      # the cue sound was skipped (controller already said it)
+                    pv.begin_cue(s.trick_requested, s.dog_id, s.dog_name, s.attempt,
+                                 self.interpreter.get_trick_rules(s.trick_requested).get('required_behavior'))
+                pv.mark_watching()
+        except Exception:
+            pass
+
+    def _pose_v2_apply(self, result) -> bool:
+        """LIVE setting, sit / lie down only: the classifier's vote replaces
+        the rules' `completed`. Returns True when it decided. In PRACTICE (and
+        for every other trick) the result is left exactly as the rules made it."""
+        try:
+            from services.ai.pose_v2 import peek_pose_v2
+            pv = peek_pose_v2()
+            verdict = pv.live_verdict() if pv is not None else None
+        except Exception:
+            verdict = None
+        if verdict is None:
+            return False
+        passed, conf = verdict
+        result.completed = bool(passed) and not result.blocked
+        if result.completed:
+            result.behavior_detected = self.interpreter.get_trick_rules(
+                self.current_session.trick_requested).get('required_behavior')
+            result.confidence = conf
+        return True
+
+    def _pose_v2_end(self, result: str, confidence: Optional[float], behavior: Optional[str]) -> None:
+        try:
+            from services.ai.pose_v2 import peek_pose_v2
+            pv = peek_pose_v2()
+            if pv is not None:
+                pv.end_cue(result, confidence, behavior)
+        except Exception as e:
+            logger.debug(f"[COACH] pose_v2 end failed: {e}")
 
     def _failure_result(self, behavior_seen: Optional[str]) -> str:
         """Classify an unsuccessful watch window: the dog did something else
@@ -1036,6 +1091,7 @@ class CoachingEngine:
         # give it the time that took. Two dogs and no way to tell them apart:
         # nothing is scored.
         detection_window += self._unscorable_wait(expected_trick, dog_name)
+        self._pose_v2_apply(result)      # changes nothing unless the LIVE setting is on (sit / lie down)
 
         if result.completed:
             self.current_session.success = True
@@ -1168,6 +1224,7 @@ class CoachingEngine:
             _ff_burst('cue', cue=trick)
         except Exception:
             pass
+        self._pose_v2_begin(trick, trick_rules)
         self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # Reset behavior tracking AFTER audio finishes
@@ -1190,6 +1247,7 @@ class CoachingEngine:
             logger.debug(f"Listening for barks (speak trick retry) from {self._listening_started_at:.3f}...")
 
         self.current_session.command_time = time.time()
+        self._pose_v2_watching()
         self.fsm_state = CoachState.RETRY_WATCHING
 
     def _state_retry_watching(self):
@@ -1249,6 +1307,7 @@ class CoachingEngine:
         result = self.interpreter.check_trick(expected_trick, dog_id=dog_name)
 
         detection_window += self._unscorable_wait(expected_trick, dog_name)
+        self._pose_v2_apply(result)      # changes nothing unless the LIVE setting is on (sit / lie down)
 
         if result.completed:
             self.current_session.success = True
