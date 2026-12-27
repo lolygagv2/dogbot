@@ -23,18 +23,8 @@ _recorder_lock = threading.Lock()
 
 
 # Skeleton connections for pose visualization
-SKELETON_CONNECTIONS = [
-    # Head connections
-    (0, 1), (0, 2), (1, 3), (2, 4),  # nose, eyes, ears
-    # Body connections
-    (5, 6),  # front shoulders
-    (5, 7), (7, 9),  # front left leg
-    (6, 8), (8, 10),  # front right leg
-    (11, 12),  # back hips
-    (11, 13), (13, 15),  # back left leg
-    (12, 14), (14, 16),  # back right leg
-    (5, 11), (6, 12),  # body spine
-]
+# dogpose_14 keypoint order and overlay lines: services/ai/dog_keypoints.py
+from services.ai.dog_keypoints import SKELETON_CONNECTIONS  # noqa: E402
 
 
 class VideoRecorder:

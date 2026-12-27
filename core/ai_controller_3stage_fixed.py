@@ -705,7 +705,7 @@ class AI3StageControllerFixed:
 
                         # Log keypoint quality but DON'T reject - we use aspect ratio for classification
                         confident_kpts = np.sum(kpts[:, 2] > 0.3)
-                        leg_keypoints = kpts[5:17, 2]
+                        leg_keypoints = kpts[0:12, 2]   # legs are 0-11 (services/ai/dog_keypoints.py)
                         confident_legs = np.sum(leg_keypoints > 0.2)
                         if confident_kpts < 6:
                             logger.debug(f"Low keypoint confidence ({confident_kpts}/24) - will use aspect-only classification")
@@ -1181,8 +1181,9 @@ class AI3StageControllerFixed:
                 return False
 
             # Get front paw keypoints (indices 9 and 10)
-            left_paw = keypoints[9]   # x, y, conf
-            right_paw = keypoints[10]
+            # dogpose_14 order (services/ai/dog_keypoints.py): front paws 0 and 6
+            left_paw = keypoints[0]   # x, y, conf
+            right_paw = keypoints[6]
 
             # Check confidence - need both paws visible
             if left_paw[2] < 0.3 or right_paw[2] < 0.3:
@@ -1195,8 +1196,8 @@ class AI3StageControllerFixed:
 
             # Get approximate body width from shoulder keypoints (5 and 6)
             if keypoints.shape[0] >= 7:
-                left_shoulder = keypoints[5]
-                right_shoulder = keypoints[6]
+                left_shoulder = keypoints[2]    # top of the front legs: 2 and 8
+                right_shoulder = keypoints[8]
                 if left_shoulder[2] > 0.3 and right_shoulder[2] > 0.3:
                     body_width = abs(left_shoulder[0] - right_shoulder[0])
                     if body_width > 0:

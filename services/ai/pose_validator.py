@@ -34,6 +34,8 @@ from typing import Optional, Tuple, List, Dict, Any
 import logging
 import threading
 
+from services.ai import dog_keypoints as _kp
+
 logger = logging.getLogger(__name__)
 
 
@@ -87,33 +89,17 @@ class PoseValidator:
     Catches garbage poses that would cause misclassification.
     """
 
-    # YOLOv8 pose keypoint indices for dogs (24 keypoints)
-    KEYPOINT_NAMES = {
-        0: 'nose', 1: 'left_eye', 2: 'right_eye',
-        3: 'left_ear', 4: 'right_ear',
-        5: 'left_shoulder', 6: 'right_shoulder',  # front
-        7: 'left_elbow', 8: 'right_elbow',
-        9: 'left_wrist', 10: 'right_wrist',       # front paws
-        11: 'left_hip', 12: 'right_hip',          # back
-        13: 'left_knee', 14: 'right_knee',
-        15: 'left_ankle', 16: 'right_ankle',      # back paws
-        17: 'tail_base', 18: 'tail_mid', 19: 'tail_tip',
-        20: 'neck', 21: 'withers', 22: 'spine_mid', 23: 'rump'
-    }
+    # dogpose_14 keypoint order (Stanford-dogs layout) — services/ai/dog_keypoints.py
+    KEYPOINT_NAMES = _kp.KEYPOINT_NAMES
 
     # Keypoint groups for validation
-    FRONT_LEG_KEYPOINTS = [5, 6, 7, 8, 9, 10]   # shoulders, elbows, paws
-    BACK_LEG_KEYPOINTS = [11, 12, 13, 14, 15, 16]  # hips, knees, ankles
-    HEAD_KEYPOINTS = [0, 1, 2, 3, 4]
-    BODY_KEYPOINTS = [17, 18, 19, 20, 21, 22, 23]
+    FRONT_LEG_KEYPOINTS = [0, 1, 2, 6, 7, 8]     # front paws, knees, elbows
+    BACK_LEG_KEYPOINTS = [3, 4, 5, 9, 10, 11]    # rear paws, knees, elbows
+    HEAD_KEYPOINTS = [16, 17, 20, 21, 14, 15, 18, 19]   # nose, chin, eyes, ears
+    BODY_KEYPOINTS = [12, 13, 22, 23]            # tail, withers, throat
 
-    # Limb pairs for geometry validation
-    LIMB_PAIRS = [
-        (5, 7), (7, 9),    # left front leg
-        (6, 8), (8, 10),   # right front leg
-        (11, 13), (13, 15), # left back leg
-        (12, 14), (14, 16), # right back leg
-    ]
+    # Leg segments for the limb-length check
+    LIMB_PAIRS = _kp.LIMB_PAIRS
 
     def __init__(self, config: PoseValidatorConfig = None):
         """Initialize validator with configuration"""
@@ -270,9 +256,11 @@ class PoseValidator:
             issues.append(f"{impossible_limbs} impossible limb lengths")
 
         # Check if skeleton is inverted (shoulders below paws)
-        if all(i < len(keypoints) for i in [5, 6, 9, 10]):
-            shoulder_y = (keypoints[5][1] + keypoints[6][1]) / 2
-            paw_y = (keypoints[9][1] + keypoints[10][1]) / 2
+        _sh, _pw = _kp.FRONT_ELBOWS, _kp.FRONT_PAWS
+        if (all(i < len(keypoints) for i in _sh + _pw)
+                and all(confidences[i] >= self.config.min_keypoint_confidence for i in _sh + _pw)):
+            shoulder_y = (keypoints[_sh[0]][1] + keypoints[_sh[1]][1]) / 2
+            paw_y = (keypoints[_pw[0]][1] + keypoints[_pw[1]][1]) / 2
             # In image coords, y increases downward
             if shoulder_y > paw_y + bbox_height * 0.35:
                 issues.append("skeleton inverted")

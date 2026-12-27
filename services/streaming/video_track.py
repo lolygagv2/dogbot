@@ -18,12 +18,8 @@ if TYPE_CHECKING:
     from services.perception.detector import DetectorService
 
 # Skeleton connections for pose visualization (matching video_recorder.py)
-SKELETON_CONNECTIONS = [
-    (0, 1), (0, 2), (1, 3), (2, 4),  # Head
-    (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),  # Front legs
-    (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),  # Back legs
-    (5, 11), (6, 12),  # Body spine
-]
+# dogpose_14 keypoint order and overlay lines: services/ai/dog_keypoints.py
+from services.ai.dog_keypoints import SKELETON_CONNECTIONS  # noqa: E402
 
 
 class WIMZVideoTrack(VideoStreamTrack):
@@ -252,7 +248,7 @@ class WIMZVideoTrack(VideoStreamTrack):
             return
 
         # Draw keypoint circles
-        for i, kp in enumerate(keypoints[:17]):
+        for i, kp in enumerate(keypoints[:24]):
             if len(kp) >= 3 and kp[2] > 0.3:  # confidence threshold
                 x, y = int(kp[0] * sx), int(kp[1] * sy)
                 if 0 <= x < frame.shape[1] and 0 <= y < frame.shape[0]:

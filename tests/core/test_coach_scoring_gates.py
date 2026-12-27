@@ -141,6 +141,39 @@ check(it._last_behavior is None, "full turn with two unidentified dogs in view: 
 # ---------------------------------------------------------------- turn tracker
 print("== turn tracker")
 from services.ai.turn_tracker import TurnTracker  # noqa: E402
+from services.ai import dog_keypoints as KP  # noqa: E402
+
+check((KP.NOSE, KP.CHIN, KP.TAIL_START, KP.WITHERS, KP.FRONT_LEFT_PAW, KP.FRONT_RIGHT_PAW) == (16, 17, 12, 22, 0, 6),
+      "keypoint order is the dogpose_14 (Stanford-dogs) layout")
+from services.ai.geometric_classifier import GeometricClassifier as _G  # noqa: E402
+from services.ai.pose_validator import PoseValidator as _PV  # noqa: E402
+check((_G.NOSE, _G.LEFT_WRIST, _G.RIGHT_WRIST, _G.LEFT_ANKLE, _G.RIGHT_ANKLE, _G.TAIL_BASE) == (16, 0, 6, 3, 9, 12)
+      and _PV.KEYPOINT_NAMES[16] == 'nose' and (0, 1) in _PV.LIMB_PAIRS,
+      "geometric rules and pose validator use that order")
+
+
+def _standing_dog():
+    """Standing dog in a 270x280 box at (100,100): head top, four paws at the bottom."""
+    k = np.zeros((24, 3), dtype=float)
+    put = lambda i, x, y: k.__setitem__(i, (x, y, 0.9))  # noqa: E731
+    for i, x in ((KP.NOSE, 360), (KP.CHIN, 358), (KP.LEFT_EYE, 355), (KP.RIGHT_EYE, 358),
+                 (KP.LEFT_EAR_BASE, 350), (KP.RIGHT_EAR_BASE, 352)):
+        put(i, x, 130)
+    put(KP.WITHERS, 320, 170); put(KP.THROAT, 345, 175); put(KP.TAIL_START, 130, 170); put(KP.TAIL_END, 105, 140)
+    for paw, knee, elbow, x in ((0, 1, 2, 330), (6, 7, 8, 340), (3, 4, 5, 150), (9, 10, 11, 160)):
+        put(paw, x, 370); put(knee, x, 310); put(elbow, x, 250)
+    return k
+
+
+g = _G()
+bb = (100.0, 100.0, 370.0, 380.0)                     # aspect 1.04 (three-quarter view)
+kk = _standing_dog()
+mask = kk[:, 2] >= g.config.min_keypoint_conf
+lab, conf = g._classify_with_keypoints(g._normalize_keypoints(kk, bb), 280 / 270, mask)
+head_y = g._get_average_y(g._normalize_keypoints(kk, bb), [g.NOSE, g.LEFT_EYE, g.RIGHT_EYE, g.LEFT_EAR, g.RIGHT_EAR], mask)
+paw_y = g._get_average_y(g._normalize_keypoints(kk, bb), [g.LEFT_ANKLE, g.RIGHT_ANKLE], mask)
+check(head_y < 0.2 and paw_y > 0.9, f"the rules read the head at the top ({head_y:.2f}) and the rear paws at the bottom ({paw_y:.2f})")
+check(lab == 'stand', f"a standing dog with paws on the floor is not 'lie' ({lab} {conf:.2f})")
 
 BOX = (100.0, 100.0, 400.0, 400.0)
 
@@ -149,9 +182,9 @@ def kp(dx, face=0.9, body=0.9):
     """24 keypoints; shoulders at centre + dx/2 box widths, rump at centre - dx/2."""
     k = np.zeros((24, 3), dtype=float)
     cx, w = 250.0, 300.0
-    k[21] = k[20] = (cx + dx * w / 2, 200, body)
-    k[23] = k[17] = (cx - dx * w / 2, 220, body)
-    for i in (0, 1, 2):
+    k[KP.WITHERS] = k[KP.THROAT] = (cx + dx * w / 2, 200, body)
+    k[KP.TAIL_START] = (cx - dx * w / 2, 220, body)
+    for i in KP.FACE:
         k[i] = (cx, 150, face)
     return k
 
@@ -189,7 +222,7 @@ tr.reset()
 h = run(tr, [FRONT, RIGHT], t0=101.0)
 check(h == [], "reset at the cue: movement from before the cue does not count")
 k = kp(0.5)
-k[23, 2] = k[17, 2] = 0.1
+k[KP.TAIL_START, 2] = 0.1
 tr = TurnTracker()
 tr.update('d', k, BOX, 1.0)
 check(tr._dogs['d']['phases'] == [], "rump not visible: frame ignored")

@@ -23,18 +23,20 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from services.ai import dog_keypoints as _kp
+
 TURN_WINDOW_S = 4.0        # one full turn must fit in this
 SIDE_MIN_FRAC = 0.18       # |front.x - back.x| / box width to count as side-on
 KP_MIN_CONF = 0.30
 FACE_VISIBLE_CONF = 0.50   # mean nose/eye confidence above this: facing the camera
 FORGET_S = 6.0
 
-NOSE, LEFT_EYE, RIGHT_EYE = 0, 1, 2
-TAIL_BASE, NECK, WITHERS, RUMP = 17, 20, 21, 23
-FRONT_KPS = (WITHERS, NECK)
-BACK_KPS = (RUMP, TAIL_BASE)
-FACE_KPS = (NOSE, LEFT_EYE, RIGHT_EYE)
-HEAD_KPS = (0, 1, 2, 3, 4)                    # nose, eyes, ears
+# dogpose_14 keypoint order: services/ai/dog_keypoints.py
+FRONT_KPS = (_kp.WITHERS, _kp.THROAT)         # shoulder end of the body
+BACK_KPS = (_kp.TAIL_START,)                  # rump end of the body
+BACK_FALLBACK_KPS = _kp.REAR_ELBOWS           # tail hidden: the tops of the rear legs
+FACE_KPS = _kp.FACE
+HEAD_KPS = _kp.HEAD                           # nose, eyes, ear bases
 
 
 def _mean_x(kpts: np.ndarray, idxs) -> Optional[float]:
@@ -50,6 +52,8 @@ def body_axis(kpts: np.ndarray, bbox) -> Optional[float]:
     front, back = _mean_x(kpts, FRONT_KPS), _mean_x(kpts, BACK_KPS)
     if front is None:
         front = _mean_x(kpts, HEAD_KPS)       # shoulders hidden: the head stands in for them
+    if back is None:
+        back = _mean_x(kpts, BACK_FALLBACK_KPS)
     if front is None or back is None:
         return None
     width = max(float(bbox[2]) - float(bbox[0]), 1.0)

@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from collections import deque
 import threading
 
+from services.ai import dog_keypoints as _kp
+
 logger = logging.getLogger(__name__)
 
 
@@ -68,25 +70,29 @@ class GeometricClassifier:
     Works when ML model fails due to poor keypoint quality.
     """
 
-    # Keypoint indices (YOLOv8 dog pose - 24 keypoints)
-    NOSE = 0
-    LEFT_EYE = 1
-    RIGHT_EYE = 2
-    LEFT_EAR = 3
-    RIGHT_EAR = 4
-    LEFT_SHOULDER = 5
-    RIGHT_SHOULDER = 6
-    LEFT_ELBOW = 7
-    RIGHT_ELBOW = 8
-    LEFT_WRIST = 9      # Front left paw
-    RIGHT_WRIST = 10    # Front right paw
-    LEFT_HIP = 11
-    RIGHT_HIP = 12
-    LEFT_KNEE = 13
-    RIGHT_KNEE = 14
-    LEFT_ANKLE = 15     # Back left paw
-    RIGHT_ANKLE = 16    # Back right paw
-    TAIL_BASE = 17
+    # Keypoint indices: dogpose_14 uses the Stanford-dogs layout, see
+    # services/ai/dog_keypoints.py (the human-style order assumed here until
+    # 2026-12-27 made "the head" two legs). The names below keep their old
+    # meaning for the rules: shoulder / hip = top joint of the front / rear
+    # leg, wrist / ankle = front / rear paw.
+    NOSE = _kp.NOSE
+    LEFT_EYE = _kp.LEFT_EYE
+    RIGHT_EYE = _kp.RIGHT_EYE
+    LEFT_EAR = _kp.LEFT_EAR_BASE
+    RIGHT_EAR = _kp.RIGHT_EAR_BASE
+    LEFT_SHOULDER = _kp.FRONT_LEFT_ELBOW
+    RIGHT_SHOULDER = _kp.FRONT_RIGHT_ELBOW
+    LEFT_ELBOW = _kp.FRONT_LEFT_KNEE
+    RIGHT_ELBOW = _kp.FRONT_RIGHT_KNEE
+    LEFT_WRIST = _kp.FRONT_LEFT_PAW      # Front left paw
+    RIGHT_WRIST = _kp.FRONT_RIGHT_PAW    # Front right paw
+    LEFT_HIP = _kp.REAR_LEFT_ELBOW
+    RIGHT_HIP = _kp.REAR_RIGHT_ELBOW
+    LEFT_KNEE = _kp.REAR_LEFT_KNEE
+    RIGHT_KNEE = _kp.REAR_RIGHT_KNEE
+    LEFT_ANKLE = _kp.REAR_LEFT_PAW       # Back left paw
+    RIGHT_ANKLE = _kp.REAR_RIGHT_PAW     # Back right paw
+    TAIL_BASE = _kp.TAIL_START
 
     def __init__(self, config: GeometricConfig = None):
         self.config = config or GeometricConfig()
