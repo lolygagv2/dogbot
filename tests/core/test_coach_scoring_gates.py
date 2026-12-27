@@ -126,7 +126,10 @@ check(it.check_trick('laydown', dog_id='elsa').completed, "one dog in view: scor
 it = interp()
 ev(it, 'stand')
 ev(it, 'spin', conf=0.8)
-check(it._last_behavior == 'stand', "a single-frame spin label is still debounced (old behaviour kept)")
+for _ in range(6):
+    ev(it, 'spin', conf=0.98)
+check(it._last_behavior == 'stand' and not it.check_trick('spin').completed,
+      "the pose model's single-frame spin label never scores, however confident or repeated")
 ev(it, 'spin', conf=0.8, method='turn', bbox=CUT_LEFT)
 hold(it, 0.4)
 check(it._last_behavior == 'spin' and it.check_trick('spin').completed,

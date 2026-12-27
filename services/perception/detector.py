@@ -1051,7 +1051,7 @@ class DetectorService:
                         _wall = self._last_frame_time
                         _frame_feed(self._last_frame, time.monotonic() - (time.time() - _wall), _wall,
                                     dogs, behaviors, current_mode.value,
-                                    getattr(self.ai, '_last_inference_time', None))
+                                    getattr(self.ai, '_last_inference_time', None), poses)
                     except Exception:
                         pass
                 elif self._ff_window_until and not self._ai_paused:
@@ -1061,11 +1061,12 @@ class DetectorService:
                     # change — same as a one-shot detection).
                     if time.monotonic() < self._ff_window_until:
                         try:
-                            _ff_dogs = self.ai.process_frame(frame, skip_behavior=True)[0]
+                            _ff_res = self.ai.process_frame(frame, skip_behavior=True)
+                            _ff_dogs, _ff_poses = _ff_res[0], _ff_res[1]
                             _wall = self._last_frame_time
                             _frame_feed(self._last_frame, time.monotonic() - (time.time() - _wall), _wall,
                                         _ff_dogs, [], current_mode.value,
-                                        getattr(self.ai, '_last_inference_time', None))
+                                        getattr(self.ai, '_last_inference_time', None), _ff_poses)
                         except Exception as e:
                             self.logger.debug(f"frame feed window inference failed: {e}")
                     else:

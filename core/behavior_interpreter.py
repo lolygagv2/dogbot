@@ -221,6 +221,11 @@ class BehaviorInterpreter:
             # being cut on one frame of it says nothing, so only the two-dog
             # rule applies to it.
             full_turn = behavior == 'spin' and method == 'turn'
+            # The pose model's single-frame "spin" class is unreliable (0.77-
+            # 0.98 on dogs sitting or standing still, 2026-12-27): it never
+            # scores. Only a spin confirmed by movement does.
+            if behavior == 'spin' and not full_turn:
+                return
             block = None
             if int(dogs_in_frame or 1) >= 2 and not dog_name:
                 block = 'two_dogs'

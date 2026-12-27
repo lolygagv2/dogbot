@@ -209,6 +209,41 @@ x = rows(ff)[0]
 check(x['mode'] == 'silent_guardian' and x['local_label'] is None and x['local_conf'] is None,
       "no behavior label -> local_label / local_conf null")
 
+# per-frame guess when the pipeline gave no label
+Pose = namedtuple('Pose', 'keypoints detection')
+
+
+def pose_for(d, conf=0.1):
+    k = np.zeros((24, 3), dtype=float)
+    k[:, 0], k[:, 1], k[:, 2] = (d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2, conf
+    return Pose(k, d)
+
+
+ff, root = make()
+tall, flat = dog(cx=200, w=150, h=260), dog(cx=450, w=260, h=150, conf=0.8)
+ff._process((FR, 0.0, T0, [tall, flat], [], 'silent_guardian', None, [pose_for(tall), pose_for(flat)]))
+r = {round(x['box_conf'], 1): x for x in rows(ff)}
+check(r[0.9]['local_label'] == 'sit' and r[0.8]['local_label'] == 'lie' and r[0.9]['local_conf'] is not None,
+      "no pipeline label (Silent Guardian): each saved box gets this frame's pose guess")
+src_ = dict(ff._sql(f"SELECT local_label, label_source FROM {ffm.TABLE}", fetch=True))
+check(set(src_.values()) == {'frame_guess'}, "a guessed label is marked frame_guess in the local table")
+ff, root = make()
+d1 = dog(w=150, h=260)
+ff._process((FR, 0.0, T0, [d1], [Beh('stand', 0.9, 0)], 'coach', None, [pose_for(d1)]))
+x = rows(ff)[0]
+check((x['local_label'], x['local_conf']) == ('stand', 0.9)
+      and ff._sql(f"SELECT label_source FROM {ffm.TABLE}", fetch=True)[0][0] == 'pipeline',
+      "a pipeline label is never replaced by the guess")
+ff, root = make()
+for i in range(100):
+    dd = dog(cx=100 + i * 4, w=150, h=180)          # aspect 1.2 -> guess sit 0.70 (>= 0.65)
+    ff._process((FR, i * 0.1, T0 + i * 0.1, [dd], [], 'coach', None, [pose_for(dd)]))
+check(len(rows(ff, "reason='close_call'")) == 0 and len(rows(ff, "reason='periodic'")) == 5,
+      "guessed labels do not change the sampling rules (no extra close calls)")
+ff, root = make()
+push(ff, 0.0, [dog()])
+check(rows(ff)[0]['local_label'] is None, "no keypoints handed over: label stays null")
+
 # ---------------------------------------------------------------- close_call
 print("== close_call")
 ff, root = make()

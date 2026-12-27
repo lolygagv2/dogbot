@@ -113,7 +113,8 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_attempt_ts REAL,
     rejected INTEGER NOT NULL DEFAULT 0,
-    reject_error TEXT
+    reject_error TEXT,
+    label_source TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_{TABLE}_unsent ON {TABLE} (sent, captured_ts);
 """
@@ -217,6 +218,7 @@ class FrameFeed:
         self._last_treat_fire = None
         self._last_prune = 0.0
         self._last_drop_log = 0.0
+        self._geo = None                         # own geometric classifier for per-frame guesses
 
         # counters
         self.dropped = 0
@@ -335,6 +337,8 @@ class FrameFeed:
             db.execute(f"ALTER TABLE {TABLE} ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0")
         if 'reject_error' not in have:
             db.execute(f"ALTER TABLE {TABLE} ADD COLUMN reject_error TEXT")
+        if 'label_source' not in have:          # 'pipeline' | 'frame_guess' (local only)
+            db.execute(f"ALTER TABLE {TABLE} ADD COLUMN label_source TEXT")
         db.commit()
         self._db = db
 
@@ -377,13 +381,14 @@ class FrameFeed:
 
     # ------------------------------------------------------------- producers (never block)
 
-    def feed(self, frame, mono: float, wall: float, dogs, behaviors, mode: str, inference_id=None) -> None:
+    def feed(self, frame, mono: float, wall: float, dogs, behaviors, mode: str, inference_id=None,
+             poses=None) -> None:
         """Called by the detection loop for every processed frame. Copies
         references and returns; a full queue drops the item."""
         if not self._enabled or not self._running:
             return
         try:
-            self._q.put_nowait((frame, mono, wall, dogs, behaviors, mode, inference_id))
+            self._q.put_nowait((frame, mono, wall, dogs, behaviors, mode, inference_id, poses))
         except queue.Full:
             self.dropped += 1
 
@@ -501,6 +506,35 @@ class FrameFeed:
         out.sort(key=lambda b: -b['conf'])
         return out[:FF_MAX_BOXES_PER_FRAME]
 
+    def _frame_guess(self, dogs, poses, index: int) -> Tuple[Optional[str], Optional[float]]:
+        """Still-pose label (sit / stand / lie) for one box from this frame's
+        keypoints: the pipeline's own geometric rules, without its vote,
+        cooldown or single-frame spin. Worker thread; a few float operations,
+        no model, no inference."""
+        try:
+            det = dogs[index]
+            pose = next((p for p in poses if p is not None and
+                         (p.detection is det or (p.detection.x1, p.detection.y1, p.detection.x2, p.detection.y2)
+                          == (det.x1, det.y1, det.x2, det.y2))), None)
+            if pose is None or pose.keypoints is None:
+                return None, None
+            if self._geo is None:
+                from services.ai.geometric_classifier import GeometricClassifier
+                self._geo = GeometricClassifier()
+            import numpy as np
+            geo, kpts = self._geo, np.asarray(pose.keypoints, dtype=float)
+            bbox = (det.x1, det.y1, det.x2, det.y2)
+            aspect = max(det.y2 - det.y1, 1) / max(det.x2 - det.x1, 1)
+            mask = kpts[:, 2] >= geo.config.min_keypoint_conf
+            if int(mask.sum()) >= geo.config.high_conf_keypoints:
+                label, conf = geo._classify_with_keypoints(geo._normalize_keypoints(kpts, bbox), aspect, mask)
+            else:
+                label, conf = geo._classify_by_aspect(aspect)
+            return str(label), float(conf)
+        except Exception as e:
+            logger.debug(f"[FF] frame guess: {e}")
+            return None, None
+
     def _threshold(self, label: str) -> Optional[float]:
         if self._thresholds is None:
             try:
@@ -512,7 +546,8 @@ class FrameFeed:
         return self._thresholds.get(label)
 
     def _process(self, item) -> None:
-        frame, mono, wall, dogs, behaviors, mode, inference_id = item
+        frame, mono, wall, dogs, behaviors, mode, inference_id = item[:7]
+        poses = item[7] if len(item) > 7 else None
         if frame is None:
             return
         if inference_id is not None:
@@ -529,6 +564,14 @@ class FrameFeed:
                 labels[idx] = (str(b.behavior), float(b.confidence))
         for box in boxes:
             box['label'], box['label_conf'] = labels.get(box['index'], (None, None))
+            # The pipeline gives a label only on some frames (never in Silent
+            # Guardian; in Coach only when its vote and cooldown allow). For
+            # the others, read the still pose of THIS frame from the keypoints
+            # the pose model already produced, so every saved crop carries the
+            # robot's guess. Sampling rules keep using the pipeline label only.
+            box['guess'], box['guess_conf'] = (None, None)
+            if box['label'] is None and poses:
+                box['guess'], box['guess_conf'] = self._frame_guess(dogs, poses, box['index'])
         try:
             from core.state import contract_mode
             mode = contract_mode(mode)          # one of the five contract modes
@@ -718,13 +761,16 @@ class FrameFeed:
             'light_level': light_level(frame), 'ir_mode': None if ir is None else int(bool(ir)),
             'pan_deg': ctx.get('pan_deg'), 'tilt_deg': ctx.get('tilt_deg'),
             'camera_id': self.camera_id(),
-            'local_label': box.get('label'),
-            'local_conf': None if box.get('label_conf') is None else round(box['label_conf'], 3),
+            'local_label': box.get('label') or box.get('guess'),
+            'local_conf': (round(box['label_conf'], 3) if box.get('label') and box.get('label_conf') is not None
+                           else round(box['guess_conf'], 3) if box.get('guess') else None),
             'dog_id': ctx.get('dog_id'), 'detector_model': det_model, 'pose_model': pose_model,
             'file_path': str(path), 'sent': 0, 'sent_at': None,
         }
-        cols = list(_COLUMNS) + ['captured_ts', 'bytes']
-        vals = [row[c] for c in _COLUMNS] + [float(rec['wall']), len(jpeg)]
+        cols = list(_COLUMNS) + ['captured_ts', 'bytes', 'label_source']
+        vals = [row[c] for c in _COLUMNS] + [float(rec['wall']), len(jpeg),
+                                             'pipeline' if box.get('label') else
+                                             'frame_guess' if box.get('guess') else None]
         self._sql(f"INSERT INTO {TABLE} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", tuple(vals))
         if reason != 'tag':
             self._n_day += 1
@@ -1010,11 +1056,12 @@ def get_frame_feed() -> FrameFeed:
         return _instance
 
 
-def feed_frame(frame, mono: float, wall: float, dogs, behaviors, mode: str, inference_id=None) -> None:
+def feed_frame(frame, mono: float, wall: float, dogs, behaviors, mode: str, inference_id=None,
+               poses=None) -> None:
     """Detection-loop hook. A single attribute test while the flag is off."""
     ff = _instance
     if ff is not None and ff._enabled and ff._running:
-        ff.feed(frame, mono, wall, dogs, behaviors, mode, inference_id)
+        ff.feed(frame, mono, wall, dogs, behaviors, mode, inference_id, poses)
 
 
 def request_burst(reason: str, cue: Optional[str] = None, tag_text: Optional[str] = None) -> None:
