@@ -564,6 +564,19 @@ check(ff.prune(now=T0 + 6 * 86400) == 0, "nothing deleted before 7 days")
 check(ff.prune(now=T0 + 7 * 86400 + 2) == 1 and not os.path.exists(old['file_path'])
       and os.path.exists(new['file_path']), "7 days after capture the file and row are deleted, sent or not")
 ff, root = make()
+push(ff, 0.0, [dog()])
+push(ff, 3.0, [dog(cx=400)])
+kept, gone = rows(ff)
+(ff._dir() / ffm.FF_PROTECTED_FILE).write_text(f"# exam set\n{kept['sample_id']}\n")
+ff.prune(now=T0 + 30 * 86400)
+check(os.path.exists(kept['file_path']) and [x['sample_id'] for x in rows(ff)] == [kept['sample_id']]
+      and not os.path.exists(gone['file_path']),
+      "a sample listed in protected_ids.txt survives the 7-day rule; the other one is deleted")
+ffm.FF_ROBOT_DISK_MAX_MB = 0.000001
+ff.prune(now=T0 + 20)
+check(os.path.exists(kept['file_path']), "a protected sample also survives the size limit")
+ffm.FF_ROBOT_DISK_MAX_MB = 1500
+ff, root = make()
 for i in range(4):
     push(ff, i * 3.0, [dog(cx=100 + i * 100)])
 a, b, c, d = rows(ff)

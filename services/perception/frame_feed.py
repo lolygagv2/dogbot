@@ -69,6 +69,7 @@ FF_MAX_TAG_BURSTS_PER_DAY = 100
 FF_QUEUE_SIZE = 64
 FF_ROBOT_DISK_MAX_MB = 1500
 FF_ROBOT_DISK_DAYS = 7
+FF_PROTECTED_FILE = 'protected_ids.txt'   # sample ids prune() must never delete
 FF_UPLOAD_MAX_PER_S = 2
 # ---------------------------------------------------------------------------
 
@@ -792,14 +793,26 @@ class FrameFeed:
 
     # ------------------------------------------------------------- disk rules
 
+    def _protected_ids(self) -> set:
+        """Sample ids listed in <frame feed folder>/protected_ids.txt (one per
+        line) are never deleted by prune(): frames kept as an evaluation set.
+        Remove the line, or the file, to let the normal rules apply again."""
+        try:
+            with open(self._dir() / FF_PROTECTED_FILE) as f:
+                return {ln.strip() for ln in f if ln.strip() and not ln.startswith('#')}
+        except OSError:
+            return set()
+
     def prune(self, now: Optional[float] = None) -> int:
         """7 days after capture, sent or not; over 1500 MB the oldest sent
         first, then the oldest unsent."""
         if self._db is None:
             return 0
         now = now if now is not None else self._wall()
-        doomed = self._sql(f"SELECT sample_id, file_path FROM {TABLE} WHERE captured_ts < ?",
-                           (now - FF_ROBOT_DISK_DAYS * 86400.0,), fetch=True)
+        protected = self._protected_ids()
+        doomed = [r for r in self._sql(f"SELECT sample_id, file_path FROM {TABLE} WHERE captured_ts < ?",
+                                       (now - FF_ROBOT_DISK_DAYS * 86400.0,), fetch=True)
+                  if r[0] not in protected]
         total = self._sql(f"SELECT COALESCE(SUM(bytes), 0) FROM {TABLE} WHERE captured_ts >= ?",
                           (now - FF_ROBOT_DISK_DAYS * 86400.0,), fetch=True)[0][0]
         limit = FF_ROBOT_DISK_MAX_MB * 1024 * 1024
@@ -810,6 +823,8 @@ class FrameFeed:
             for sid, fp, nbytes in rows:
                 if total <= limit:
                     break
+                if sid in protected:
+                    continue
                 doomed.append((sid, fp))
                 total -= nbytes
         for sid, fp in doomed:
