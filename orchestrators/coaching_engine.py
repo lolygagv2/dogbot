@@ -527,6 +527,13 @@ class CoachingEngine:
             next_idx = 0
 
         trick = self.TRICKS[next_idx]
+        # "come" is judged by the dog approaching: a dog already at the robot
+        # cannot show it, so take the next trick instead.
+        if trick == 'come' and len(self.TRICKS) > 1 and self._come_by_approach() and self._come_judge.close_now():
+            skipped = trick
+            next_idx = (next_idx + 1) % len(self.TRICKS)
+            trick = self.TRICKS[next_idx]
+            logger.info(f"[COACH] {skipped} skipped: dog is already close -> {trick}")
         logger.info(f"Sequential rotation: {trick} (index {next_idx}/{len(self.TRICKS)-1})")
         return trick
 
@@ -817,6 +824,7 @@ class CoachingEngine:
             except Exception:
                 pass
             self._pose_v2_begin(trick, trick_rules)
+            self._come_begin(trick)
             self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # CRITICAL: Reset behavior tracking AFTER audio finishes
@@ -875,6 +883,15 @@ class CoachingEngine:
         s = self.current_session
         if not s:
             return
+        if s.trick_requested == 'come' and getattr(self, '_come_active', False):
+            try:
+                from services.ai.pose_v2 import peek_pose_v2
+                pv = peek_pose_v2()
+                if pv is not None:
+                    pv.note_extra('come', getattr(self, '_come_last', None) or self._come_judge.verdict())
+            except Exception:
+                pass
+            self._come_judge.end()
         self._pose_v2_end(result, confidence, behavior)
         try:
             from services.cloud.behavior_events import publish_trick_attempt
@@ -883,6 +900,38 @@ class CoachingEngine:
                                   behavior=behavior)
         except Exception as e:
             logger.debug(f"[COACH] trick_attempt publish failed: {e}")
+
+    # ---- "come" judged by approach (services/ai/come_judge.py) ---------
+    @property
+    def _come_judge(self):
+        from services.ai.come_judge import get_come_judge
+        return get_come_judge()
+
+    def _come_by_approach(self) -> bool:
+        try:
+            from services.ai.come_judge import read_mode
+            return read_mode() == 'approach'
+        except Exception:
+            return False
+
+    def _come_begin(self, trick: str) -> None:
+        self._come_active = False
+        if trick == 'come' and self._come_by_approach():
+            self._come_judge.begin()
+            self._come_active = True
+
+    def _come_apply(self, trick: str, result) -> None:
+        """For "come": the pass comes from the dog approaching, whatever its
+        pose. The pose rules' own answer has already been noted."""
+        if trick != 'come' or not getattr(self, '_come_active', False):
+            return
+        v = self._come_judge.verdict() or {'passed': False, 'why': None}
+        self._come_last = v
+        result.completed = bool(v['passed']) and result.blocked != 'two_dogs'
+        result.behavior_detected = 'approach' if result.completed else None
+        result.confidence = float(v.get('confidence') or 0.0) if result.completed else 0.0
+        if result.completed:
+            logger.info(f"[COACH] come: passed by approach ({v['why']} at {v['at_s']} s, baseline {v['baseline']})")
 
     # ---- pose_v2 picture classifier (services/ai/pose_v2.py) -----------
     def _pose_v2_begin(self, trick: str, trick_rules: Dict[str, Any]) -> None:
@@ -896,6 +945,15 @@ class CoachingEngine:
             logger.debug(f"[COACH] pose_v2 begin failed: {e}")
 
     def _pose_v2_watching(self) -> None:
+        try:    # "come": the answer window starts now
+            s = self.current_session
+            if s is not None and s.trick_requested == 'come' and self._come_by_approach():
+                j = self._come_judge
+                if not getattr(self, '_come_active', False) or time.time() - (j._t_cue or 0) > 8.0:
+                    self._come_begin('come')     # the cue sound was skipped
+                j.watching()
+        except Exception as e:
+            logger.debug(f"[COACH] come watching failed: {e}")
         try:
             from services.ai.pose_v2 import peek_pose_v2
             pv, s = peek_pose_v2(), self.current_session
@@ -1094,6 +1152,7 @@ class CoachingEngine:
         # nothing is scored.
         detection_window += self._unscorable_wait(expected_trick, dog_name)
         self._pose_v2_apply(result)      # changes nothing unless the LIVE setting is on (sit / lie down)
+        self._come_apply(expected_trick, result)
 
         if result.completed:
             self.current_session.success = True
@@ -1119,6 +1178,8 @@ class CoachingEngine:
             else:
                 logger.info(f"Timeout - no behavior detected for {expected_trick}")
             seen = result.behavior_detected or self.current_session.behavior_detected
+            if expected_trick == 'come' and getattr(self, '_come_active', False):
+                seen = None              # no approach: timeout or no_dog, never "wrong pose"
             self._report_attempt(self._failure_result(seen),
                                  confidence=result.confidence if seen else None, behavior=seen)
 
@@ -1227,6 +1288,7 @@ class CoachingEngine:
         except Exception:
             pass
         self._pose_v2_begin(trick, trick_rules)
+        self._come_begin(trick)
         self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # Reset behavior tracking AFTER audio finishes
@@ -1310,6 +1372,7 @@ class CoachingEngine:
 
         detection_window += self._unscorable_wait(expected_trick, dog_name)
         self._pose_v2_apply(result)      # changes nothing unless the LIVE setting is on (sit / lie down)
+        self._come_apply(expected_trick, result)
 
         if result.completed:
             self.current_session.success = True
@@ -1324,6 +1387,8 @@ class CoachingEngine:
             self.fsm_state = CoachState.FINAL_FAILURE
             logger.info(f"Retry timeout - {expected_trick} not performed")
             seen = result.behavior_detected or self.current_session.behavior_detected
+            if expected_trick == 'come' and getattr(self, '_come_active', False):
+                seen = None              # no approach: timeout or no_dog, never "wrong pose"
             self._report_attempt(self._failure_result(seen),
                                  confidence=result.confidence if seen else None, behavior=seen)
 

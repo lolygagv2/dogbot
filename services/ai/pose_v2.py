@@ -284,7 +284,7 @@ class PoseV2:
                'dog_id': dog_id, 'dog_name': dog_name, 'required_behavior': required_behavior,
                'target_class': target, 'v2_decides': bool(mode == 'live' and target in LIVE_CLASSES),
                't_cue': now, 't_watch': None, 'samples': [], 'dir': None,
-               'rules_pass_at': None, 'rules_pass_conf': None, 'rules_seen': None, 'last': None}
+               'rules_pass_at': None, 'rules_pass_conf': None, 'rules_seen': None, 'last': None, 'extra': {}}
         day = datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%d')
         stamp = datetime.fromtimestamp(now, timezone.utc).strftime('%H%M%S')
         cue['dir'] = self._notes / 'cues' / day / f"{stamp}_{trick}_{cue['attempt']}_{cue['cue_id']}"
@@ -410,6 +410,12 @@ class PoseV2:
             cue['rules_pass_at'] = time.time()
             cue['rules_pass_conf'] = confidence
 
+    def note_extra(self, key: str, value: Any) -> None:
+        """Anything else worth keeping with this cue (e.g. the "come" verdict)."""
+        cue = self._cue
+        if cue is not None:
+            cue['extra'][key] = value
+
     def latest_text(self, max_age_s: float = 1.5) -> Optional[str]:
         """'v2: sit 93%' for the video text, while a cue is open and the last
         answer is fresh; None otherwise."""
@@ -483,6 +489,7 @@ class PoseV2:
             'cut_off': sum(1 for s in answered if s['cut_edges']),
             'two_dogs': sum(1 for s in cue['samples'] if s.get('dogs_in_view', 0) > 1),
             'folder': str(cue['dir']),
+            **cue['extra'],
         }
         try:
             (cue['dir'] / 'cue.json').write_text(json.dumps({**summary, 'samples': cue['samples']}, indent=1))

@@ -15,6 +15,7 @@ from core.bus import get_bus, publish_vision_event
 from core.state import get_state, SystemMode
 from services.perception.frame_feed import feed_frame as _frame_feed
 from services.ai.pose_v2 import offer_frame as _pose_v2_offer
+from services.ai.come_judge import feed_frame as _come_feed
 from core.store import get_store
 
 # Dual-stream configuration (R-STREAM / work order §2B):
@@ -1066,6 +1067,10 @@ class DetectorService:
                     # uses the chip in the gap before the next one. One
                     # attribute test otherwise; never blocks.
                     if current_mode == SystemMode.COACH:
+                        try:    # box size history for "come" (a few float operations)
+                            _come_feed(dogs, (AI_RESOLUTION[1], AI_RESOLUTION[0]), self._last_frame_time)
+                        except Exception:
+                            pass
                         try:
                             _pose_v2_offer(self._last_frame, dogs, (AI_RESOLUTION[1], AI_RESOLUTION[0]),
                                            self._last_frame_time)
