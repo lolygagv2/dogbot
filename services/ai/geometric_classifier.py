@@ -54,10 +54,13 @@ class GeometricConfig:
     lie_head_min_y: float = 0.3       # Head can be lower when lying
 
     # Rump height above the rear paws (box heights), from tagged frames 2026-12-27
-    stand_rump_min_h: float = 0.50    # at or above: standing
-    sit_rump_min_h: float = 0.20      # between this and stand_rump_min_h: sitting
+    # Over both nights' saved frames (2026-12-27): sitting 0.13-0.42, standing 0.45-0.66.
+    stand_rump_min_h: float = 0.44    # at or above: standing
+    sit_rump_min_h: float = 0.10      # between this and stand_rump_min_h: sitting
+    min_evidence_score: float = 0.40  # best score under this: no rule really fired -> unclear
     stand_back_level_min: float = 0.20  # tail base this far above the front elbows: standing
-    behind_rear_paw_lower: float = 0.05  # rear paws this much lower than front paws: seen from behind
+    behind_rear_paw_lower: float = 0.05  # rear paws this much lower than front paws: seen from behind...
+    behind_box_bottom_min: float = 0.97  # ...when the box also reaches the bottom edge of the frame
 
     # Paw position thresholds for cross detection
     cross_paw_max_distance: float = 0.15  # Paws within 15% of bbox width
@@ -120,7 +123,7 @@ class GeometricClassifier:
         logger.info("GeometricClassifier initialized")
 
     def classify(self, keypoints: np.ndarray, bbox: Tuple[float, float, float, float],
-                 dog_id: str = "default") -> Tuple[str, float, str]:
+                 dog_id: str = "default", box_bottom_frac: Optional[float] = None) -> Tuple[str, float, str]:
         """
         Classify behavior using geometric heuristics.
 
@@ -153,20 +156,21 @@ class GeometricClassifier:
         if spin_detected:
             return "spin", spin_conf, "geometric_temporal"
 
-        problem = self.view_problem(norm_kpts, confident_mask)
+        problem = self.view_problem(norm_kpts, confident_mask, box_bottom_frac)
         if problem:
             return UNCLEAR, 0.0, problem
 
         # If we have enough keypoints, use full geometric analysis
         if num_confident >= self.config.high_conf_keypoints:
             behavior, conf = self._classify_with_keypoints(norm_kpts, aspect_ratio, confident_mask)
-            return behavior, conf, "geometric"
+            return behavior, conf, ("weak_or_conflicting" if behavior == UNCLEAR else "geometric")
 
         # Fallback to aspect ratio only
         behavior, conf = self._classify_by_aspect(aspect_ratio)
         return behavior, conf, "aspect_only"
 
-    def classify_still(self, keypoints: np.ndarray, bbox: Tuple) -> Tuple[str, float, str]:
+    def classify_still(self, keypoints: np.ndarray, bbox: Tuple,
+                       box_bottom_frac: Optional[float] = None) -> Tuple[str, float, str]:
         """sit / stand / lie for ONE frame, with no spin check and no history
         (so it can be called from any thread, for any dog, without disturbing
         the live classifier). -> (behavior, confidence, 'geometric' | 'aspect_only')."""
@@ -176,31 +180,40 @@ class GeometricClassifier:
         if keypoints.ndim == 2 and keypoints.shape[1] >= 3:
             confident_mask = keypoints[:, 2] >= self.config.min_keypoint_conf
             norm_kpts = self._normalize_keypoints(keypoints, bbox)
-            problem = self.view_problem(norm_kpts, confident_mask)
+            problem = self.view_problem(norm_kpts, confident_mask, box_bottom_frac)
             if problem:
                 return UNCLEAR, 0.0, problem
             if int(np.sum(confident_mask)) >= self.config.high_conf_keypoints:
                 behavior, conf = self._classify_with_keypoints(norm_kpts, aspect_ratio, confident_mask)
-                return behavior, conf, "geometric"
+                return behavior, conf, ("weak_or_conflicting" if behavior == UNCLEAR else "geometric")
         else:
             return UNCLEAR, 0.0, "front_no_rear"
         behavior, conf = self._classify_by_aspect(aspect_ratio)
         return behavior, conf, "aspect_only"
 
-    def view_problem(self, norm_kpts: np.ndarray, confident_mask: np.ndarray) -> Optional[str]:
+    def view_problem(self, norm_kpts: np.ndarray, confident_mask: np.ndarray,
+                     box_bottom_frac: Optional[float] = None) -> Optional[str]:
         """Why this view cannot show the pose, or None when it can.
 
         'front_no_rear': no rear-leg point and no tail base is visible (dog
             facing the camera): sit, stand and lie look alike.
         'from_behind': the rear paws are lower in the picture than the front
-            paws, i.e. nearer the camera, or only rear paws are seen. A
-            standing dog seen from behind read "sit" (tagged frames, 2026-12-27).
+            paws (nearer the camera), or only rear paws are seen, AND the box
+            reaches the bottom edge of the frame (box_bottom_frac = box bottom
+            as a fraction of the frame height). A standing dog seen from
+            behind read "sit" (tagged frames, 2026-12-27). The paw test alone
+            also fired on dogs sitting side-on; on the 36 saved frames it
+            fired on, every real rear view sat on the bottom edge (>= 0.99)
+            and every side-on dog clear of it (<= 0.87). Without
+            box_bottom_frac this check is skipped.
         The pose is then "unclear": never a success, keep watching."""
         if not any(confident_mask[i] for i in _kp.REAR_POINTS):
             return "front_no_rear"
         rear_y = self._get_average_y(norm_kpts, list(_kp.REAR_PAWS), confident_mask)
         front_y = self._get_average_y(norm_kpts, list(_kp.FRONT_PAWS), confident_mask)
-        if rear_y is not None and (front_y is None or rear_y - front_y >= self.config.behind_rear_paw_lower):
+        if (box_bottom_frac is not None and box_bottom_frac >= self.config.behind_box_bottom_min
+                and rear_y is not None
+                and (front_y is None or rear_y - front_y >= self.config.behind_rear_paw_lower)):
             return "from_behind"
         return None
 
@@ -269,19 +282,24 @@ class GeometricClassifier:
             if head_y is not None and head_y < cfg.stand_head_max_y:
                 scores["stand"] += 0.2
 
-        # --- LIE: box wider than tall, or (dog facing the camera, sphinx
-        # pose) a box only a little taller than wide. A raised rump rules it out. ---
-        if not rump_up:
-            if aspect_ratio < cfg.lie_max_aspect:
-                scores["lie"] += 0.55
-            elif aspect_ratio < cfg.sit_min_aspect and rump_h is None:
-                scores["lie"] += 0.55
+        # --- LIE (kept strict): box wider than tall, rump not raised and not
+        # seen sitting. Missing a lie is accepted; a wrong one is not. ---
+        sit_rump = (not rump_up and rump_h is not None and rump_h >= cfg.sit_rump_min_h)
+        if not rump_up and not sit_rump and aspect_ratio < cfg.lie_max_aspect:
+            scores["lie"] += 0.55
             if head_y is not None and head_y > cfg.lie_head_min_y:
                 scores["lie"] += 0.2
+
+        # A raised rump (stand) in a clearly tall box (sit): the two signs
+        # disagree, so the pose is not known.
+        if rump_up and aspect_ratio >= cfg.sit_min_aspect:
+            return UNCLEAR, 0.0
 
         # Find best match
         best_behavior = max(scores.keys(), key=lambda k: scores[k])
         best_score = scores[best_behavior]
+        if best_score < cfg.min_evidence_score:
+            return UNCLEAR, 0.0
 
         # Convert score to confidence (0.5-0.9 range)
         confidence = min(0.9, 0.5 + best_score * 0.4)

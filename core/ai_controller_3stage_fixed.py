@@ -851,7 +851,7 @@ class AI3StageControllerFixed:
         kept only when the keypoint rules say the same; else the rules win."""
         d = pose.detection
         geo_b, geo_c, geo_m = self.geometric_classifier.classify_still(
-            pose.keypoints, (d.x1, d.y1, d.x2, d.y2))
+            pose.keypoints, (d.x1, d.y1, d.x2, d.y2), box_bottom_frac=d.y2 / float(self.input_size[1]))
         if geo_b == "unclear":
             return "unclear", 0.0, f"unclear_{geo_m}"
         if geo_b == lstm_behavior:
@@ -1073,7 +1073,7 @@ class AI3StageControllerFixed:
                         aspect_ratio = bbox_height / max(bbox_width, 1)
 
                         geo_behavior, geo_conf, geo_method = self.geometric_classifier.classify(
-                            pose.keypoints, bbox, dog_id_geo
+                            pose.keypoints, bbox, dog_id_geo, box_bottom_frac=det.y2 / float(self.input_size[1])
                         )
 
                         # Only use geometric if it gives reasonable confidence
@@ -1111,7 +1111,8 @@ class AI3StageControllerFixed:
                     _aspect = (_d.y2 - _d.y1) / max(_d.x2 - _d.x1, 1)
                     if _aspect >= 1.15:
                         _geo_b, _geo_c, _geo_m = self.geometric_classifier.classify(
-                            _p.keypoints, (_d.x1, _d.y1, _d.x2, _d.y2), f"dog_{dog_idx}")
+                            _p.keypoints, (_d.x1, _d.y1, _d.x2, _d.y2), f"dog_{dog_idx}",
+                            box_bottom_frac=_d.y2 / float(self.input_size[1]))
                         if _geo_b == "sit" and _geo_c >= 0.6:
                             logger.debug(f"Dog {dog_idx}: SIT override (lstm={behavior_name}@{max_prob:.2f}, "
                                          f"aspect={_aspect:.2f}, geo sit@{_geo_c:.2f})")

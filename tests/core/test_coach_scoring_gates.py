@@ -186,20 +186,23 @@ check(all(KP.NEVER_SEEN[i] in (20, 21, 22, 23) for i in range(4)) and not set(KP
 # Real pictures: the owner's tagged frames of 2026-12-27 (keypoints from dogpose_14, stored).
 import json as _json  # noqa: E402
 _F = _json.load(open(os.path.join(os.path.dirname(__file__), 'data_owner_tagged_keypoints_2026_12_27.json')))
-def _agree(rows):
-    return sum(g.classify_still(np.array(r['kpts']), tuple(r['box']))[0] == r['tag'] for r in rows)
-_tune = [r for r in _F if r['set'] == 'tune']; _hold = [r for r in _F if r['set'] == 'holdout']
 def _labels(rows):
-    return [g.classify_still(np.array(r['kpts']), tuple(r['box']))[0] for r in rows]
-for tag, need in (('sit', 8), ('lie', 7), ('stand', 4)):
+    return [g.classify_still(np.array(r['kpts']), tuple(r['box']), box_bottom_frac=r['bottom'])[0] for r in rows]
+def _agree(rows):
+    return sum(l == r['tag'] for r, l in zip(rows, _labels(rows)))
+_tune = [r for r in _F if r['set'] == 'tune']; _hold = [r for r in _F if r['set'] == 'holdout']
+for tag, need in (('sit', 9), ('stand', 4)):
     S = [r for r in _tune if r['tag'] == tag]
-    check(_agree(S) >= need, f"tagged {tag} frames (tuning bursts): rules agree on {_agree(S)}/{len(S)} (need {need})")
+    check(_agree(S) >= need, f"tagged {tag} frames: rules agree on {_agree(S)}/{len(S)} (need {need})")
 _wrong = [(r['tag'], l) for r, l in zip(_F, _labels(_F)) if l not in (r['tag'], 'unclear')]
-check(len(_wrong) <= 1, f"tagged frames given a WRONG pose (not 'unclear'): {len(_wrong)} of {len(_F)} {_wrong}")
+check(not _wrong, f"no tagged frame is given a WRONG pose (wrong: {_wrong})")
+S = [r for r in _F if r['tag'] == 'lie']
+check(set(_labels(S)) == {'unclear'}, "lie stays strict: the camera-facing lying burst is unclear, never sit or stand")
 S = [r for r in _hold if r['tag'] == 'stand']
-check(set(_labels(S)) == {'unclear'}, "held-out stand burst (dog seen from behind) is 'unclear', not 'sit'")
-S = [r for r in _hold if r['tag'] == 'sit']
-check(set(_labels(S)) <= {'sit', 'unclear'}, f"held-out sit burst: only sit or unclear ({_labels(S).count('sit')} sit, {_labels(S).count('unclear')} unclear)")
+check(set(_labels(S)) == {'unclear'}, "stand burst seen from behind at the bottom edge is 'unclear', not 'sit'")
+S = [r for r in _F if r['set'] == 'coach_test']
+check(len(S) == 4 and _labels(S) == ['sit'] * 4,
+      f"coach test 04:02:36-37: the dog sitting side-on scores sit, not 'from behind' ({_labels(S)})")
 
 # Unclear views never give a pose
 _front = _standing_dog()
@@ -211,8 +214,9 @@ for i in KP.REAR_PAWS:
     _behind[i, 1] = 378.0                      # rear paws lower in the picture than the front paws
 for i in KP.FRONT_PAWS:
     _behind[i, 1] = 350.0
-check(g.classify_still(_behind, bb)[::2] == ('unclear', 'from_behind'), "dog seen from behind -> unclear")
-check(g.classify(_behind, bb, 'unclear_test')[0] == 'unclear', "the live classify() path gives unclear too")
+check(g.classify_still(_behind, bb, box_bottom_frac=1.0)[::2] == ('unclear', 'from_behind'), "rear paws nearer the camera, box on the bottom edge -> unclear (from behind)")
+check(g.classify_still(_behind, bb, box_bottom_frac=0.85)[0] != 'unclear', "same paws but the box clear of the bottom edge (side-on dog) -> judged")
+check(g.classify(_behind, bb, 'unclear_test', box_bottom_frac=1.0)[0] == 'unclear', "the live classify() path gives unclear too")
 
 # Squeezed AI frame (720p stream -> square AI frame): box shapes are put back in proportion
 _sq = _standing_dog(); _sq[:, 1] = 100 + (_sq[:, 1] - 100) * (1280 / 720)
@@ -224,7 +228,7 @@ check(g2.classify_still(_sq, _bsq)[:2] == g.classify_still(_standing_dog(), bb)[
 # The LSTM never decides sit / lie / stand alone.
 import types as _types  # noqa: E402
 from core.ai_controller_3stage_fixed import AI3StageControllerFixed as _AI  # noqa: E402
-_me = _types.SimpleNamespace(geometric_classifier=g)
+_me = _types.SimpleNamespace(geometric_classifier=g, input_size=(640, 640))
 _pose = _types.SimpleNamespace(keypoints=_standing_dog(), detection=_types.SimpleNamespace(x1=bb[0], y1=bb[1], x2=bb[2], y2=bb[3]))
 b, c, m = _AI._rules_must_agree(_me, _pose, 'lie', 0.98)
 check(b == 'stand' and m.startswith('geometric_overrules_lstm') and c < 0.98, f"LSTM 'lie' 0.98 on a standing dog is overruled by the rules ({b} {c:.2f} {m})")

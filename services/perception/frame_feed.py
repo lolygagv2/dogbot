@@ -533,7 +533,8 @@ class FrameFeed:
                 if abs(sx - sy) > 1e-3:
                     kpts = kpts.copy(); kpts[:, 0] *= sx; kpts[:, 1] *= sy
                     bbox = (det.x1 * sx, det.y1 * sy, det.x2 * sx, det.y2 * sy)
-            label, conf, _how = geo.classify_still(kpts, bbox)
+            bottom = (det.y2 / float(ai_size[0])) if ai_size and ai_size[0] else None
+            label, conf, _how = geo.classify_still(kpts, bbox, box_bottom_frac=bottom)
             if label == 'unclear':               # the view cannot show the pose: no guess
                 return None, None
             return str(label), float(conf)
