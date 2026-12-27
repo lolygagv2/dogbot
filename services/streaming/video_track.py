@@ -306,6 +306,15 @@ class WIMZVideoTrack(VideoStreamTrack):
                             status_text = f"[COACH] {fsm}"
                 except Exception:
                     status_text = "[COACH MODE]"
+                # Picture classifier's current answer, while a cue is open
+                try:
+                    from services.ai.pose_v2 import peek_pose_v2
+                    _pv = peek_pose_v2()
+                    _v2 = _pv.latest_text() if _pv is not None else None
+                    if _v2:
+                        status_text = f"{status_text} | {_v2}"
+                except Exception:
+                    pass
 
             elif mode == SystemMode.MISSION:
                 try:

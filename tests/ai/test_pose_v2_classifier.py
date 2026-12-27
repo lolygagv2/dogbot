@@ -171,8 +171,15 @@ p, fake, tmp = run_cue([('lie', .9)] * 6, mode='live', trick='laydown', required
 check(p.live_verdict()[0] is True, "live lie down: passed on 4 lies")
 p, fake, tmp = run_cue([('sit', .9)] * 6, mode='live', trick='laydown', required='lie')
 check(p.live_verdict() == (False, 0.0), "live lie down while she sits: not passed")
-p, fake, tmp = run_cue([('sit', .79)] * 8, mode='live')
-check(p.live_verdict() == (False, 0.0), "live sit at 0.79: not passed (threshold 0.8)")
+check(pv.LIVE_THRESHOLD == 0.7, "the live pass mark is 0.7")
+p, fake, tmp = run_cue([('sit', .75)] * 8, mode='live')
+check(p.live_verdict()[0] is True, "live sit at 0.75: passed (pass mark 0.7)")
+p, fake, tmp = run_cue([('sit', .69)] * 8, mode='live')
+check(p.live_verdict() == (False, 0.0), "live sit at 0.69: not passed")
+p._cue['last'] = ('sit', 0.934, __import__('time').time() - 10)
+check(p.latest_text() is None, "video text: nothing when the last answer is old")
+p._cue['last'] = ('sit', 0.934, __import__('time').time())
+check(p.latest_text() == 'v2: sit 93%', "video text: 'v2: sit 93%' while the answer is fresh")
 p, fake, tmp = run_cue([('upright', .95)] * 6, mode='live', trick='come', required='stand')
 check(p.live_verdict() is None, "live, come: v2 does not decide")
 p, fake, tmp = run_cue([('upright', .95)] * 6, mode='live', trick='spin', required='spin')
@@ -200,6 +207,32 @@ for mode, answers, rules_done, want_decided, want_done in (
     check(decided == want_decided and r.completed == want_done,
           f"{mode}: rules say {'done' if rules_done else 'not done'}, v2 sees {answers[0][0]} -> "
           f"{'v2' if want_decided else 'rules'} decide, completed = {want_done}")
+# LIVE keeps what the rules said
+p, fake, tmp = run_cue([('lie', .95)] * 6, mode='live', trick='laydown', required='lie')
+pv._instance = p
+eng.current_session.trick_requested = 'laydown'
+r = TrickCheckResult(completed=False, behavior_detected='stand', confidence=0.98)
+eng._pose_v2_apply(r)
+s = p.end_cue('success', r.confidence, r.behavior_detected, now=T0 + 3)
+check(r.completed and r.behavior_detected == 'lie' and s['decided_by'] == 'v2' and s['reported']['result'] == 'success',
+      "live lie down: v2 passes it and that is what is reported")
+check(s['rules_would_pass'] is False and s['rules_pose_seen'] == 'stand' and s['rules']['result'] == 'not_passed_when_v2_decided',
+      "the notes still say the old rules had not passed and saw 'stand'")
+p, fake, tmp = run_cue([('upright', .95)] * 6, mode='live')
+pv._instance = p
+eng.current_session.trick_requested = 'sit'
+r = TrickCheckResult(completed=True, behavior_detected='sit', confidence=0.8)
+eng._pose_v2_apply(r)
+s = p.end_cue('timeout', None, None, now=T0 + 3)
+check(not r.completed and s['rules_would_pass'] is True and s['rules']['result'] == 'success' and s['rules']['behavior'] == 'sit'
+      and s['reported']['result'] == 'timeout', "live sit: v2 says no, the notes say the old rules would have passed it")
+p, fake, tmp = run_cue([('sit', .95)] * 6, mode='practice')
+pv._instance = p
+r = TrickCheckResult(completed=True, behavior_detected='sit', confidence=0.8)
+eng._pose_v2_apply(r)
+s = p.end_cue('success', 0.8, 'sit', now=T0 + 3)
+check(r.completed and s['rules_would_pass'] is True and s['rules'] == s['reported'], "practice: rules decide and are recorded as before")
+
 p, fake, tmp = run_cue([('sit', .95)] * 6, mode='live')
 pv._instance = p
 r = TrickCheckResult(completed=False, blocked='two_dogs')

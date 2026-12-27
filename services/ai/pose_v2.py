@@ -18,7 +18,8 @@ Setting `pose_v2_mode` (robot settings table):
   practice (default)  it only writes notes; the current rules decide.
   live                for "sit" and "lie down" ONLY it decides instead of the
                       current rules: pass = at least 4 of the last 6 answers
-                      are the asked pose at >= 0.8. Everything else unchanged.
+                      are the asked pose at >= 0.7. Everything else unchanged.
+                      The notes still say what the current rules would have said.
   off                 nothing runs.
 Change it with:  env_new/bin/python -m services.ai.pose_v2 mode practice|live|off
 (read at the start of each cue, no restart needed).
@@ -61,7 +62,7 @@ SAMPLE_INTERVAL_S = 0.18                         # every 2nd detector frame: 4 t
 MAX_CUE_S = 60.0                                 # a cue nobody closed ends itself
 VOTE_WINDOW = 6
 VOTE_NEEDED = 4
-LIVE_THRESHOLD = 0.8
+LIVE_THRESHOLD = 0.7                             # Morgan, 2026-12-27 (was 0.8 while in practice)
 REPORT_THRESHOLDS = (0.8, 0.7)
 EDGE_FRAC = 0.02                                 # box within 2 % of a frame edge = cut off
 TOO_LARGE_FRAC = 0.85                            # box this tall or wide = too close
@@ -243,7 +244,8 @@ class PoseV2:
         cue = {'cue_id': uuid.uuid4().hex[:12], 'mode': mode, 'trick': trick, 'attempt': int(attempt or 1),
                'dog_id': dog_id, 'dog_name': dog_name, 'required_behavior': required_behavior,
                'target_class': target, 'v2_decides': bool(mode == 'live' and target in LIVE_CLASSES),
-               't_cue': now, 't_watch': None, 'samples': [], 'dir': None}
+               't_cue': now, 't_watch': None, 'samples': [], 'dir': None,
+               'rules_pass_at': None, 'rules_pass_conf': None, 'rules_seen': None, 'last': None}
         day = datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%d')
         stamp = datetime.fromtimestamp(now, timezone.utc).strftime('%H%M%S')
         cue['dir'] = self._notes / 'cues' / day / f"{stamp}_{trick}_{cue['attempt']}_{cue['cue_id']}"
@@ -348,12 +350,35 @@ class PoseV2:
                 'answer': CLASSES[k], 'confidence': round(float(p[k]), 4),
                 'box': {a: round(float(box[a]), 4) for a in ('x', 'y', 'w', 'h')},
                 'box_conf': round(box['conf'], 3), 'infer_ms': round(ms, 1), **box_notes(box)})
+            cue['last'] = (CLASSES[k], float(p[k]), now)
         try:
             (cue['dir'] / name).write_bytes(jpeg)
         except OSError as e:
             logger.debug(f"[POSE-V2] picture not saved: {e}")
 
     # ---- verdicts -------------------------------------------------------
+
+    def note_rules(self, completed: bool, behavior: Optional[str], confidence: Optional[float]) -> None:
+        """What the current rules say right now (Coach calls this on every
+        look, before a LIVE verdict replaces it), so the notes can always
+        tell what the rules would have decided."""
+        cue = self._cue
+        if cue is None:
+            return
+        if behavior:
+            cue['rules_seen'] = behavior
+        if completed and cue['rules_pass_at'] is None:
+            cue['rules_pass_at'] = time.time()
+            cue['rules_pass_conf'] = confidence
+
+    def latest_text(self, max_age_s: float = 1.5) -> Optional[str]:
+        """'v2: sit 93%' for the video text, while a cue is open and the last
+        answer is fresh; None otherwise."""
+        cue = self._cue
+        last = cue['last'] if cue is not None else None
+        if not last or time.time() - last[2] > max_age_s:
+            return None
+        return f"v2: {last[0]} {last[1]:.0%}"
 
     def live_verdict(self) -> Optional[Tuple[bool, float]]:
         """LIVE setting, sit / lie down only: (passed, confidence). None in
@@ -398,7 +423,16 @@ class PoseV2:
             'target_class': target,
             'cue_spoken_s': round((cue['t_watch'] or now) - cue['t_cue'], 2),
             'watched_s': round(now - cue['t_watch'], 2) if cue['t_watch'] else 0.0,
-            'rules': {'result': result, 'confidence': confidence, 'behavior': behavior},
+            # What was reported for this cue (by the rules in practice, by v2
+            # where v2 decides), and what the current rules said on their own.
+            'reported': {'result': result, 'confidence': confidence, 'behavior': behavior},
+            'rules': ({'result': result, 'confidence': confidence, 'behavior': behavior} if not cue['v2_decides'] else
+                      {'result': 'success' if cue['rules_pass_at'] else 'not_passed_when_v2_decided' if result == 'success'
+                       else result, 'confidence': cue['rules_pass_conf'], 'behavior': cue['rules_seen']}),
+            'rules_would_pass': bool(cue['rules_pass_at']) if cue['v2_decides'] else (result == 'success'),
+            'rules_pass_at_s': round(cue['rules_pass_at'] - (cue['t_watch'] or cue['t_cue']), 2) if cue['rules_pass_at'] else None,
+            'rules_pose_seen': cue['rules_seen'],
+            'live_pass_mark': LIVE_THRESHOLD,
             'v2_would_pass': {k: v['passed'] for k, v in would.items()} if target else None,
             'v2_vote': would if target else None,
             'v2_answers_while_watching': counts,
@@ -418,8 +452,9 @@ class PoseV2:
             logger.warning(f"[POSE-V2] notes not written: {e}")
         wp = summary['v2_would_pass']
         if True:
-            logger.info(f"[POSE-V2] {cue['mode']} {cue['trick']} #{cue['attempt']}: rules={result}"
-                        f"{'/' + behavior if behavior else ''}, v2 at 0.8={wp['0.8'] if wp else 'n/a'}, "
+            logger.info(f"[POSE-V2] {cue['mode']} {cue['trick']} #{cue['attempt']} decided by {summary['decided_by']}: "
+                        f"reported={result}{'/' + behavior if behavior else ''}, "
+                        f"rules alone={summary['rules']['result']}, v2 at 0.8={wp['0.8'] if wp else 'n/a'}, "
                         f"at 0.7={wp['0.7'] if wp else 'n/a'}, answers={counts}, pictures={len(answered)}, "
                         f"too_close={summary['too_close']}, cut_off={summary['cut_off']}")
         return summary

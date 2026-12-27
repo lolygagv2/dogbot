@@ -914,6 +914,8 @@ class CoachingEngine:
         try:
             from services.ai.pose_v2 import peek_pose_v2
             pv = peek_pose_v2()
+            if pv is not None:      # keep what the rules said, whoever decides
+                pv.note_rules(bool(result.completed), result.behavior_detected, result.confidence)
             verdict = pv.live_verdict() if pv is not None else None
         except Exception:
             verdict = None
