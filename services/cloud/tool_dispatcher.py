@@ -887,7 +887,10 @@ class ToolDispatcher:
             logger.info(f"[FF] tag_burst refused: {refused}")
             return _err(refused, {'feature_disabled': 'frame feed is switched off on this robot',
                                   'invalid_tag_text': 'tag_text must be 1 to 40 characters',
-                                  'rate_limited': 'one tag burst per 8 s, 100 a day'}[refused])
+                                  'rate_limited': 'one tag burst per 8 s, 100 a day',
+                                  'robot_asleep': 'the robot is asleep; wake it first',
+                                  'detection_unavailable': 'the camera or detector is not running'}
+                        .get(refused, refused))
         logger.info(f"[FF] tag_burst burst_id={out['burst_id']} frames_saved={out['frames_saved']}")
         return {'ok': True, 'burst_id': out['burst_id'], 'frames_saved': out['frames_saved']}
 

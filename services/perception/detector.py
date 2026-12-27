@@ -138,6 +138,7 @@ class DetectorService:
         # Camera pause state (for MANUAL mode)
         self._camera_paused = False
         self._ai_paused = False
+        self._ff_window_until = 0.0     # monotonic end of a frame feed tag_burst inference window
         # Dog Identity v1: newest dog boxes (normalised) for evidence stills,
         # and a one-shot "detect on the next frame" request for scan_for_dogs.
         # Neither changes what the loop does unless a scan asks.
@@ -803,6 +804,12 @@ class DetectorService:
         self._oneshot_req.clear()
         self._oneshot_done.set()
 
+    def request_inference_window(self, seconds: float) -> None:
+        """Frame Feed tag_burst: run detection-only inference on the loop's
+        frames for `seconds` while the mode itself runs none (idle / manual).
+        A mode that runs its own inference simply takes over. Any thread."""
+        self._ff_window_until = time.monotonic() + max(0.0, min(float(seconds), 10.0))
+
     def request_detection(self, timeout_s: float = 1.5) -> Optional[Dict[str, Any]]:
         """Dog boxes on the next camera frame: {'frame', 'boxes', 'time'} or
         None (camera down, AI paused, or no answer in time). Any thread."""
@@ -1047,6 +1054,22 @@ class DetectorService:
                                     getattr(self.ai, '_last_inference_time', None))
                     except Exception:
                         pass
+                elif self._ff_window_until and not self._ai_paused:
+                    # Frame Feed tag_burst in idle / manual: detection-only
+                    # inference for the 6 s of the burst, handed to the frame
+                    # feed and nowhere else (nothing published, no state
+                    # change — same as a one-shot detection).
+                    if time.monotonic() < self._ff_window_until:
+                        try:
+                            _ff_dogs = self.ai.process_frame(frame, skip_behavior=True)[0]
+                            _wall = self._last_frame_time
+                            _frame_feed(self._last_frame, time.monotonic() - (time.time() - _wall), _wall,
+                                        _ff_dogs, [], current_mode.value,
+                                        getattr(self.ai, '_last_inference_time', None))
+                        except Exception as e:
+                            self.logger.debug(f"frame feed window inference failed: {e}")
+                    else:
+                        self._ff_window_until = 0.0
                 if self._oneshot_req.is_set():
                     self._serve_oneshot(frame, dogs, ran_ai)
 

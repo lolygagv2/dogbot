@@ -62,6 +62,14 @@ def context(sending=False):
 
 
 T0 = 1_800_000_000.0      # wall
+PREP = {'calls': [], 'refuse': None}
+
+
+def prepare_tag(seconds):
+    PREP['calls'].append(seconds)
+    return PREP['refuse']
+
+
 TMP = tempfile.mkdtemp(prefix='ff_test_')
 N = [0]
 
@@ -73,7 +81,7 @@ def make(enabled=True, **kw):
     ff = FrameFeed(media_dir=os.path.join(root, 'media'), db_path=os.path.join(root, 'wimz.db'),
                    settings=Settings('true' if enabled else None), camera_id='imx708_wide',
                    context=context, thresholds={'sit': 0.65, 'lie': 0.70, 'stand': 0.60, 'spin': 0.70},
-                   **{'wall': (lambda: T0), **kw})
+                   **{'wall': (lambda: T0), 'prepare_tag': prepare_tag, **kw})
     if enabled:
         ff._open_db()
         ff._load_counts()
@@ -334,7 +342,13 @@ check(ff.tag_burst('again') == {'refused': 'rate_limited'}, "second tag burst in
 check(ff.tag_burst('') == {'refused': 'invalid_tag_text'} and ff.tag_burst('   ') == {'refused': 'invalid_tag_text'}
       and ff.tag_burst('x' * 41) == {'refused': 'invalid_tag_text'} and ff.tag_burst(None) == {'refused': 'invalid_tag_text'},
       "empty / blank / 41 chars / missing -> invalid_tag_text (checked before rate_limited)")
+check(PREP['calls'] == [6.5], "tag burst asks the detection loop for a 6.5 s detection window (idle / manual)")
 ff._last_tag_burst = -1e9
+PREP['refuse'] = 'robot_asleep'
+n_before = ff._n_tag_bursts_day
+check(ff.tag_burst('nap') == {'refused': 'robot_asleep'} and ff._n_tag_bursts_day == n_before
+      and ff._last_tag_burst == -1e9, "asleep: refused with robot_asleep, no burst counted")
+PREP['refuse'] = None
 ff._n_tag_bursts_day = ffm.FF_MAX_TAG_BURSTS_PER_DAY
 check(ff.tag_burst('x' * 40) == {'refused': 'rate_limited'}, "100 tag bursts a day -> rate_limited")
 stop.set()
@@ -447,6 +461,9 @@ _ffo._load_counts()
 check('rejected' not in _had
       and {'rejected', 'reject_error'} <= {r[1] for r in _ffo._db.execute(f"PRAGMA table_info({ffm.TABLE})")},
       "an older frame_sample_local table gains the reject columns")
+ff2._sql(f"UPDATE {ffm.TABLE} SET reason = 'tag' WHERE sample_id = ?", (order[3],))
+check(ff2.next_unsent()['sample_id'] == order[3], "tag frames are sent before older frames of other reasons")
+ff2._sql(f"UPDATE {ffm.TABLE} SET reason = 'periodic' WHERE sample_id = ?", (order[3],))
 ff3 = FrameFeed(media_dir=os.path.join(root, 'media'), db_path=os.path.join(root, 'wimz.db'),
                 settings=Settings('true'), camera_id='imx708_wide', context=context, wall=lambda: T0 + 4000)
 ff3._open_db()

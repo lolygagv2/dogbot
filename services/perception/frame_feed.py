@@ -180,7 +180,7 @@ class FrameFeed:
     def __init__(self, *, media_dir: Optional[Path] = None, db_path: Optional[Path] = None,
                  settings=None, camera_id: Optional[str] = None, context=None,
                  thresholds: Optional[Dict[str, float]] = None, models: Optional[Tuple[str, str]] = None,
-                 wall=time.time, rng: Optional[random.Random] = None):
+                 wall=time.time, rng: Optional[random.Random] = None, prepare_tag=None):
         self._media_dir = Path(media_dir) if media_dir else None
         self._db_path = Path(db_path) if db_path else None
         self._settings = settings
@@ -190,6 +190,7 @@ class FrameFeed:
         self._models = models
         self._wall = wall
         self._rng = rng or random.Random()
+        self._prepare_tag = prepare_tag or _robot_prepare_tag
 
         self._enabled: Optional[bool] = None
         self._lock = threading.RLock()
@@ -432,6 +433,15 @@ class FrameFeed:
                 return {'refused': 'rate_limited'}
             if not self._running and not self.start():
                 return {'refused': 'feature_disabled'}
+            # idle / manual run no detection of their own: ask the loop for a
+            # detection window for the burst. A sleeping robot refuses.
+            try:
+                why_not = self._prepare_tag(FF_TAG_BURST_S + 0.5)
+            except Exception as e:
+                logger.debug(f"[FF] tag prepare: {e}")
+                why_not = None
+            if why_not:
+                return {'refused': why_not}
             self._last_tag_burst = now
             self._n_tag_bursts_day += 1
         burst = self.request_burst('tag', tag_text=tag_text)
@@ -782,7 +792,8 @@ class FrameFeed:
         """Oldest sample the relay has not acknowledged and that is due."""
         now = now if now is not None else self._wall()
         rows = self._sql(f"SELECT {','.join(_COLUMNS)}, attempts, last_attempt_ts FROM {TABLE} "
-                         f"WHERE sent = 0 AND rejected = 0 ORDER BY captured_ts ASC, sample_id ASC LIMIT 200",
+                         f"WHERE sent = 0 AND rejected = 0 "
+                         f"ORDER BY (reason = 'tag') DESC, captured_ts ASC, sample_id ASC LIMIT 200",
                          fetch=True)
         for r in rows:
             row = dict(zip(list(_COLUMNS) + ['attempts', 'last_attempt_ts'], r))
@@ -965,6 +976,24 @@ def _robot_context(sending: bool = False) -> Dict[str, Any]:
             _models_cache = ('', '')
     out['models'] = _models_cache
     return out
+
+
+def _robot_prepare_tag(seconds: float) -> Optional[str]:
+    """Before a tag burst: None when frames will be processed, else the reason
+    to refuse. In idle / manual the detection loop is asked to run
+    detection-only inference for the burst."""
+    try:
+        from services.power.sleep_manager import is_asleep
+        if is_asleep():
+            return 'robot_asleep'
+    except Exception:
+        pass
+    from services.perception.detector import get_detector_service
+    det = get_detector_service()
+    if getattr(det, '_ai_paused', False) or not getattr(det, 'camera_initialized', True):
+        return 'detection_unavailable'
+    det.request_inference_window(seconds)
+    return None
 
 
 # ---------------------------------------------------------------- module API
