@@ -61,13 +61,14 @@ def dog(x1=200, y1=150, x2=420, y2=500, conf=0.9):
 
 FRAME = np.random.default_rng(1).integers(0, 255, (640, 640, 3), dtype=np.uint8)
 T0 = 1_800_000_000.0
+MODEL = 'v4'
 
 
 def run_cue(answers, mode='practice', trick='sit', required='sit', dogs=None, n=None, spoken=2):
     """One cue: `spoken` pictures while the cue is spoken, the rest while watching."""
     tmp = Path(tempfile.mkdtemp())
     fake = Fake(answers)
-    p = pv.PoseV2(infer_fn=fake, notes_dir=tmp, mode_fn=lambda: mode, threaded=False)
+    p = pv.PoseV2(infer_fn=fake, notes_dir=tmp, mode_fn=lambda: mode, threaded=False, model_fn=lambda: MODEL)
     p.begin_cue(trick, 'd1', 'Bezik', 1, required, now=T0)
     n = n if n is not None else len(answers)
     for i in range(n):
@@ -150,7 +151,7 @@ s = p.end_cue('timeout', now=T0 + 2)
 check(s['two_dogs'] == 4 and s['pictures'] == 4, "two dogs: noted, the surer box is used")
 
 print("pace")
-p = pv.PoseV2(infer_fn=Fake([('sit', .9)]), notes_dir=Path(tempfile.mkdtemp()), mode_fn=lambda: 'practice', threaded=False)
+p = pv.PoseV2(infer_fn=Fake([('sit', .9)]), notes_dir=Path(tempfile.mkdtemp()), mode_fn=lambda: 'practice', threaded=False, model_fn=lambda: MODEL)
 p.begin_cue('sit', 'd', 'n', 1, 'sit', now=T0)
 for i in range(30):                                   # detector at 10 frames a second for 3 s
     p.offer(FRAME, [dog()], (640, 640), wall=T0 + i * 0.1)
@@ -166,7 +167,7 @@ p, fake, tmp = run_cue([('sit', .95)] * 6, mode='live')
 v = p.live_verdict()
 check(v is not None and v[0] is True and abs(v[1] - 0.95) < 0.01, "live sit, 4 watched sits at 0.95: passed with that confidence")
 s = p.end_cue('success', v[1], 'sit', now=T0 + 2)
-check(s['decided_by'] == 'v2' and s['mode'] == 'live', "notes say v2 decided")
+check(s['decided_by'] == 'v4' and s['model'] == 'v4' and s['mode'] == 'live', "notes say v4 decided")
 p, fake, tmp = run_cue([('lie', .9)] * 6, mode='live', trick='laydown', required='lie')
 check(p.live_verdict()[0] is True, "live lie down: passed on 4 lies")
 p, fake, tmp = run_cue([('sit', .9)] * 6, mode='live', trick='laydown', required='lie')
@@ -179,15 +180,23 @@ check(p.live_verdict() == (False, 0.0), "live sit at 0.69: not passed")
 p._cue['last'] = ('sit', 0.934, __import__('time').time() - 10)
 check(p.latest_text() is None, "video text: nothing when the last answer is old")
 p._cue['last'] = ('sit', 0.934, __import__('time').time())
-check(p.latest_text() == 'v2: sit 93%', "video text: 'v2: sit 93%' while the answer is fresh")
+check(p.latest_text() == 'v4: sit 93%', "video text: 'v4: sit 93%' while the answer is fresh")
 p, fake, tmp = run_cue([('upright', .95)] * 6, mode='live', trick='come', required='stand')
 check(p.live_verdict() is None, "live, come: v2 does not decide")
 p, fake, tmp = run_cue([('upright', .95)] * 6, mode='live', trick='spin', required='spin')
 check(p.live_verdict() is None, "live, spin: v2 does not decide")
-p = pv.PoseV2(infer_fn=Fake([('sit', .9)]), notes_dir=Path(tempfile.mkdtemp()), mode_fn=lambda: 'off', threaded=False)
+p = pv.PoseV2(infer_fn=Fake([('sit', .9)]), notes_dir=Path(tempfile.mkdtemp()), mode_fn=lambda: 'off', threaded=False, model_fn=lambda: MODEL)
 p.begin_cue('sit', 'd', 'n', 1, 'sit', now=T0)
 check(p._cue is None, "setting off: nothing runs")
 check(pv.DEFAULT_MODE == 'practice', "the default setting is practice")
+MODEL = 'v2'
+p, fake, tmp = run_cue([('sit', .95)] * 6, mode='live')
+s = p.end_cue('success', 0.9, 'sit', now=T0 + 2)
+check(s['model'] == 'v2' and s['decided_by'] == 'v2', "setting pose_model = v2: the notes say v2 (going back works)")
+MODEL = 'v4'
+check(set(pv.MODELS) == {'v2', 'v4'} and str(pv.MODELS['v2']).endswith('pose_v2/pose_v2_h8.hef')
+      and str(pv.MODELS['v4']).endswith('pose_v4/pose_v4_h8.hef'), "v2's and v4's files are separate")
+
 
 print("Coach engine: the rules' result is only replaced in LIVE")
 from core.behavior_interpreter import TrickCheckResult  # noqa: E402
@@ -214,7 +223,7 @@ eng.current_session.trick_requested = 'laydown'
 r = TrickCheckResult(completed=False, behavior_detected='stand', confidence=0.98)
 eng._pose_v2_apply(r)
 s = p.end_cue('success', r.confidence, r.behavior_detected, now=T0 + 3)
-check(r.completed and r.behavior_detected == 'lie' and s['decided_by'] == 'v2' and s['reported']['result'] == 'success',
+check(r.completed and r.behavior_detected == 'lie' and s['decided_by'] == 'v4' and s['reported']['result'] == 'success',
       "live lie down: v2 passes it and that is what is reported")
 check(s['rules_would_pass'] is False and s['rules_pose_seen'] == 'stand' and s['rules']['result'] == 'not_passed_when_v2_decided',
       "the notes still say the old rules had not passed and saw 'stand'")

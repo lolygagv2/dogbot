@@ -22,7 +22,10 @@ Setting `pose_v2_mode` (robot settings table):
                       The notes still say what the current rules would have said.
   off                 nothing runs.
 Change it with:  env_new/bin/python -m services.ai.pose_v2 mode practice|live|off
-(read at the start of each cue, no restart needed).
+Setting `pose_model` chooses the model: v2 or v4 (each in /data/models/pose_<name>).
+Change it with:  env_new/bin/python -m services.ai.pose_v2 model v2|v4
+Both are read at the start of each cue, no restart needed. The notes and the
+video text carry the model's name.
 
 Notes, one folder per cue: /data/pose_v2/cues/<day>/<time>_<trick>_<n>_<id>/
   cue.json   time, dog, trick, every picture's 4 scores, what the current
@@ -48,8 +51,15 @@ import numpy as np
 
 logger = logging.getLogger('PoseV2')
 
-MODEL_DIR = Path('/data/models/pose_v2')
-HEF_NAME = 'pose_v2_h8.hef'
+# Models that can be chosen with the setting `pose_model`. Each has its own
+# folder and spec.json; v2 and v4 share input, crop, letterbox, class order
+# and output layout (v4's spec says so), and the outputs are asked from
+# HailoRT as FLOAT32, so each model's own dequantization numbers are applied
+# by HailoRT from the .hef.
+MODELS = {'v2': Path('/data/models/pose_v2/pose_v2_h8.hef'),
+          'v4': Path('/data/models/pose_v4/pose_v4_h8.hef')}
+MODEL_SETTING_KEY = 'pose_model'
+DEFAULT_MODEL = 'v2'
 NOTES_DIR = Path('/data/pose_v2')
 SETTING_KEY = 'pose_v2_mode'
 MODES = ('off', 'practice', 'live')
@@ -138,15 +148,31 @@ class _Chip:
     The detector activates its own network for each inference and lets go
     again; this does the same in between, under the controller's chip lock."""
 
-    def __init__(self, ai):
+    def __init__(self, ai, model: str = DEFAULT_MODEL):
         self._ai = ai
         self._vdev = None
         self._ng = None
+        self._groups: Dict[str, Any] = {}    # model name -> configured network (per VDevice)
+        self.model = model if model in MODELS else DEFAULT_MODEL
         self.error: Optional[str] = None
+
+    def set_model(self, model: str) -> None:
+        """Use another model from the next picture on."""
+        if model in MODELS and model != self.model and MODELS[model].is_file():
+            with self._ai.chip_lock:
+                self.model = model
+                self._ng = None
 
     def _configure(self) -> None:
         import hailo_platform as hpf
-        hef = hpf.HEF(str(MODEL_DIR / HEF_NAME))
+        if self._vdev is not self._ai.vdevice:
+            self._groups = {}                # new VDevice (after sleep): configure again
+        if self.model in self._groups:
+            (self._hef, self._ng, self._ng_params, self._in_params, self._out_params,
+             self._in_name) = self._groups[self.model]
+            self._vdev = self._ai.vdevice
+            return
+        hef = hpf.HEF(str(MODELS[self.model]))
         params = hpf.ConfigureParams.create_from_hef(hef=hef, interface=hpf.HailoStreamInterface.PCIe)
         ng = self._ai.vdevice.configure(hef, params)[0]
         self._hef = hef
@@ -158,12 +184,14 @@ class _Chip:
             ng, quantized=False, format_type=hpf.FormatType.FLOAT32)   # HailoRT dequantizes
         self._in_name = hef.get_input_vstream_infos()[0].name
         self._vdev = self._ai.vdevice
-        logger.info(f"[POSE-V2] model loaded on the chip: {HEF_NAME}")
+        self._groups[self.model] = (hef, ng, self._ng_params, self._in_params, self._out_params, self._in_name)
+        logger.info(f"[POSE] model loaded on the chip: {MODELS[self.model].name}")
 
     def release(self) -> None:
         """Called (under the chip lock) before the controller releases the VDevice."""
         self._ng = None
         self._vdev = None
+        self._groups = {}
 
     def infer(self, x224: np.ndarray) -> Optional[np.ndarray]:
         """224x224x3 uint8 RGB -> 4 raw scores (dequantized), or None."""
@@ -184,7 +212,8 @@ class _Chip:
                 self.error = f"{type(e).__name__}: {e}"
                 self._ng = None
                 self._vdev = None
-                logger.warning(f"[POSE-V2] inference failed: {self.error}")
+                self._groups = {}
+                logger.warning(f"[POSE] inference failed: {self.error}")
                 return None
 
 
@@ -193,7 +222,9 @@ class _Chip:
 class PoseV2:
     def __init__(self, infer_fn: Optional[Callable[[np.ndarray], Optional[np.ndarray]]] = None,
                  notes_dir: Optional[Path] = None, mode_fn: Optional[Callable[[], str]] = None,
-                 threaded: bool = True):
+                 threaded: bool = True, model_fn: Optional[Callable[[], str]] = None):
+        self._model_fn = model_fn or read_model
+        self.model = DEFAULT_MODEL
         self._infer = infer_fn
         self._notes = Path(notes_dir) if notes_dir else NOTES_DIR
         self._mode_fn = mode_fn or read_mode
@@ -210,16 +241,17 @@ class PoseV2:
 
     def attach(self, ai) -> bool:
         """Use the AI controller's chip. False when the model file is missing."""
-        if not (MODEL_DIR / HEF_NAME).is_file():
-            logger.warning(f"[POSE-V2] {MODEL_DIR / HEF_NAME} not found - classifier off")
+        self.model = self._model_fn()
+        if not MODELS[self.model].is_file():
+            logger.warning(f"[POSE] {MODELS[self.model]} not found - classifier off")
             return False
-        self._chip = _Chip(ai)
+        self._chip = _Chip(ai, self.model)
         self._infer = self._chip.infer
         try:
             ai.aux_release_hooks.append(self._chip.release)
         except Exception:
             pass
-        logger.info(f"[POSE-V2] attached, mode = {self._mode_fn()}")
+        logger.info(f"[POSE] attached, model = {self.model}, mode = {self._mode_fn()}")
         return True
 
     def available(self) -> bool:
@@ -240,8 +272,15 @@ class PoseV2:
         if mode == 'off' or not self.available():
             return
         now = now if now is not None else time.time()
+        want = self._model_fn()                          # the setting is read at each cue
+        if want != self.model and self._chip is not None and MODELS[want].is_file():
+            self._chip.set_model(want)
+        if self._chip is not None:
+            self.model = self._chip.model
+        elif want in MODELS:
+            self.model = want
         target = RULE_TO_CLASS.get(required_behavior or '')
-        cue = {'cue_id': uuid.uuid4().hex[:12], 'mode': mode, 'trick': trick, 'attempt': int(attempt or 1),
+        cue = {'cue_id': uuid.uuid4().hex[:12], 'model': self.model, 'mode': mode, 'trick': trick, 'attempt': int(attempt or 1),
                'dog_id': dog_id, 'dog_name': dog_name, 'required_behavior': required_behavior,
                'target_class': target, 'v2_decides': bool(mode == 'live' and target in LIVE_CLASSES),
                't_cue': now, 't_watch': None, 'samples': [], 'dir': None,
@@ -252,7 +291,7 @@ class PoseV2:
         try:
             cue['dir'].mkdir(parents=True, exist_ok=True)
         except OSError as e:
-            logger.warning(f"[POSE-V2] cannot write notes: {e}")
+            logger.warning(f"[POSE] cannot write notes: {e}")
             return
         with self._lock:
             self._cue = cue
@@ -298,7 +337,7 @@ class PoseV2:
             try:
                 self._process(*item)
             except Exception as e:
-                logger.warning(f"[POSE-V2] picture skipped: {e}")
+                logger.warning(f"[POSE] picture skipped: {e}")
 
     def _process(self, frame, dogs, ai_size, now: float) -> None:
         from services.perception.frame_feed import crop_jpeg
@@ -354,7 +393,7 @@ class PoseV2:
         try:
             (cue['dir'] / name).write_bytes(jpeg)
         except OSError as e:
-            logger.debug(f"[POSE-V2] picture not saved: {e}")
+            logger.debug(f"[POSE] picture not saved: {e}")
 
     # ---- verdicts -------------------------------------------------------
 
@@ -378,7 +417,7 @@ class PoseV2:
         last = cue['last'] if cue is not None else None
         if not last or time.time() - last[2] > max_age_s:
             return None
-        return f"v2: {last[0]} {last[1]:.0%}"
+        return f"{cue['model']}: {last[0]} {last[1]:.0%}"
 
     def live_verdict(self) -> Optional[Tuple[bool, float]]:
         """LIVE setting, sit / lie down only: (passed, confidence). None in
@@ -418,7 +457,8 @@ class PoseV2:
             counts[s['answer']] = counts.get(s['answer'], 0) + 1
         summary = {
             'cue_id': cue['cue_id'], 'time': datetime.fromtimestamp(cue['t_cue'], timezone.utc).isoformat(),
-            'mode': cue['mode'], 'decided_by': decided_by or ('v2' if cue['v2_decides'] else 'rules'),
+            'model': cue['model'],
+            'mode': cue['mode'], 'decided_by': decided_by or (cue['model'] if cue['v2_decides'] else 'rules'),
             'dog_id': cue['dog_id'], 'dog_name': cue['dog_name'], 'trick': cue['trick'], 'attempt': cue['attempt'],
             'target_class': target,
             'cue_spoken_s': round((cue['t_watch'] or now) - cue['t_cue'], 2),
@@ -449,10 +489,10 @@ class PoseV2:
             with open(self._notes / 'cues.jsonl', 'a') as f:
                 f.write(json.dumps(summary) + '\n')
         except OSError as e:
-            logger.warning(f"[POSE-V2] notes not written: {e}")
+            logger.warning(f"[POSE] notes not written: {e}")
         wp = summary['v2_would_pass']
         if True:
-            logger.info(f"[POSE-V2] {cue['mode']} {cue['trick']} #{cue['attempt']} decided by {summary['decided_by']}: "
+            logger.info(f"[POSE] {cue['model']} {cue['mode']} {cue['trick']} #{cue['attempt']} decided by {summary['decided_by']}: "
                         f"reported={result}{'/' + behavior if behavior else ''}, "
                         f"rules alone={summary['rules']['result']}, v2 at 0.8={wp['0.8'] if wp else 'n/a'}, "
                         f"at 0.7={wp['0.7'] if wp else 'n/a'}, answers={counts}, pictures={len(answered)}, "
@@ -460,7 +500,7 @@ class PoseV2:
         return summary
 
     def status(self) -> Dict[str, Any]:
-        return {'mode': self._mode_fn(), 'available': self.available(), 'cue_open': self._cue is not None,
+        return {'model': self.model, 'mode': self._mode_fn(), 'available': self.available(), 'cue_open': self._cue is not None,
                 'dropped': self.dropped, 'chip_error': self._chip.error if self._chip else None}
 
 
@@ -473,6 +513,25 @@ def read_mode() -> str:
     except Exception:
         val = None
     return val if val in MODES else DEFAULT_MODE
+
+
+def read_model() -> str:
+    try:
+        from core.store import get_store
+        val = get_store().get_setting(MODEL_SETTING_KEY)
+    except Exception:
+        val = None
+    return val if val in MODELS else DEFAULT_MODEL
+
+
+def write_model(model: str) -> str:
+    if model not in MODELS:
+        raise ValueError(f"model must be one of {tuple(MODELS)}")
+    if not MODELS[model].is_file():
+        raise ValueError(f"{MODELS[model]} is missing")
+    from core.store import get_store
+    get_store().set_setting(MODEL_SETTING_KEY, model)
+    return model
 
 
 def write_mode(mode: str) -> str:
@@ -510,5 +569,8 @@ if __name__ == '__main__':
     import sys
     if len(sys.argv) == 3 and sys.argv[1] == 'mode':
         print(f"{SETTING_KEY} = {write_mode(sys.argv[2])}")
+    elif len(sys.argv) == 3 and sys.argv[1] == 'model':
+        print(f"{MODEL_SETTING_KEY} = {write_model(sys.argv[2])}")
     else:
-        print(f"{SETTING_KEY} = {read_mode()}   (set with: python -m services.ai.pose_v2 mode practice|live|off)")
+        print(f"{MODEL_SETTING_KEY} = {read_model()}, {SETTING_KEY} = {read_mode()}   "
+              f"(set with: python -m services.ai.pose_v2 model v2|v4   or   mode practice|live|off)")
