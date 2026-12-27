@@ -21,11 +21,19 @@ Model: MobileNetV2, 224x224, input = letterboxed dog crop, RGB.
   dogs. Each is a setting (`--min-stand`, `--min-lie`, `--min-days`,
   `--min-dogs`); with pose-labelled existing photos (`--extra`) fewer relay
   crops may do. Prefer 7 or more days before trusting a result.
-- Test set: whole relay days only. Existing photos are train only.
+- Test set: whole relay days only. Existing photos go to train and
+  validation only (`--extra-val-frac`, default 0.10), and crops of one source
+  image or video always stay in the same split.
 - Existing photos (the dogpose_14 set, Pomeranian photos) need a pose label
   first: `--crop-yolo IMAGES LABELS OUT` cuts the dog boxes into
-  `OUT/unlabelled`; sort them into `OUT/sit`, `stand`, `lie`, `other`, then
+  `OUT/unlabelled` exactly as the robot's Frame Feed cuts its crops, and
+  writes `OUT/sources.csv` (which source each crop came from). Check the
+  groups there, sort the crops into `OUT/sit`, `stand`, `lie`, `other`, then
   pass `--extra OUT`.
+- Rows in `labels` with source `robot` are ignored. `dog_visible` and
+  `dog_count` come from the newest row whose source equals `label_by`.
+- Hand review (`review.csv`) only for: owner tag (sit / lie down / stand)
+  against the label, or owner row against the newest claude row.
 
 ## Steps (PowerShell, from this folder)
 1. Unpack the relay export (`images/<sample_id>.jpg` + `labels.jsonl`), e.g. to `D:\wimz\relay_export`.
@@ -41,10 +49,9 @@ Model: MobileNetV2, 224x224, input = letterboxed dog crop, RGB.
 5. Send back `pose_cls.hef`, `classes.json`, `report.txt`, `quantised_report.txt`.
 
 ## Not tested
-`prepare_dataset.py` (including `--extra` and `--crop-yolo`) was run on the
-robot against a made-up export in the relay's field layout. `train_classifier.py`
-and `compile_hef.py` have never been run: the robot has no GPU, no torchvision
-weights download and no Dataflow Compiler. Inside `labels` rows the script
-looks for `dog_visible`, `dog_count` and a posture under `label` or `posture`;
-if the rows use other names, those checks silently do nothing: look at the
-"left out" line the script prints.
+`prepare_dataset.py` is covered by `tests/ai/test_pose_classifier_dataset.py`
+and was run on the robot against a made-up export in the relay's layout.
+`train_classifier.py` and `compile_hef.py` have never been run: the robot has
+no GPU and no Dataflow Compiler. "Newest" label row means the latest
+`created_at` / `labeled_at` / `ts` if the rows carry one, otherwise the last
+row in the list.

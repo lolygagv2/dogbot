@@ -14,24 +14,34 @@ per crop with (names as the relay gave them, 2026-12-27):
 Rules
   - "down" (label) and "lie down" (tag_text) both mean lie; play_bow, jumping,
     moving, other -> other
-  - left out: label null or cant_tell, dog_visible false, dog_count > 1
-  - owner tag and label disagree, or two label rows disagree -> review.csv,
-    not in the dataset (owner tags do not win automatically)
+  - rows in "labels" with source "robot" are the robot's own local_label: they
+    are ignored everywhere (their dog_visible / dog_count are defaults)
+  - left out: label null or cant_tell; dog_visible false or dog_count > 1 in
+    the newest "labels" row whose source equals label_by
+  - hand review (review.csv, not in the dataset) only for: owner tag (sit /
+    lie down / stand; never spin) differs from label, or the newest owner row
+    differs from the newest claude row (both giving a posture)
   - counts are printed as frames AND distinct bursts, per day and per dog
   - TEST = whole relay days only (newest first, about --test-frac of the relay
     frames, every selected dog present). Validation = whole relay bursts from
-    the other days. Existing photos (--extra) go to TRAIN only.
+    the other days, plus --extra-val-frac of the existing photos.
   - refuses to build below --min-stand / --min-lie relay frames, --min-days,
     --min-dogs (defaults 300 / 300 / 3 / 2). 3 days is the minimum to run;
     prefer 7 or more before trusting a result.
+  "Newest" row = latest created_at / labeled_at / ts if the rows carry one,
+  otherwise the last one in the list.
 
 Existing photos (the dogpose_14 set, Pomeranian photos)
   --extra DIR      DIR/{sit,stand,lie,other}/*.jpg|png : pose-labelled dog
-                   crops. Train only.
+                   crops. Train and validation only, never test. Crops of the
+                   same source image or video always land in the same split
+                   (DIR/sources.csv from --crop-yolo, else the file name).
   --crop-yolo IMAGES LABELS OUT   helper, run once: cuts every dog box of a
                    YOLO-format dataset (the dogpose_14 one) into OUT/unlabelled
-                   as crops (15 % margin, like the robot's), ready to be sorted
-                   into the four class folders. Does nothing else.
+                   exactly as the robot's Frame Feed cuts its crops (box padded
+                   15 % each side, clamped, long edge 512 px downscale only,
+                   JPEG 85) and writes OUT/sources.csv (crop, source image,
+                   group). Sort the crops into the four class folders.
 
 Usage (PowerShell):
   python prepare_dataset.py --export D:\\wimz\\relay_export --out D:\\wimz\\pose_ds
@@ -43,6 +53,7 @@ import collections
 import csv
 import json
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -52,14 +63,47 @@ import numpy as np
 from common import CLASSES, DROP_LABELS, LABEL_MAP, TAG_MAP, letterbox
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-CROP_PAD_FRAC, CROP_LONG_EDGE = 0.15, 512        # same as the robot's Frame Feed crops
+# Same numbers as the robot: services/perception/frame_feed.py (FF_CROP_PAD_FRAC,
+# FF_CROP_LONG_EDGE_PX, FF_JPEG_QUALITY). tests/ai/test_pose_classifier_dataset.py
+# checks the two functions give the same picture.
+CROP_PAD_FRAC, CROP_LONG_EDGE, CROP_JPEG_QUALITY = 0.15, 512, 85
+
+
+def ff_crop(frame, x, y, w, h):
+    """Frame Feed crop. x, y = top-left corner, w, h = size, all fractions of
+    the frame. -> BGR crop, or None when the box is empty."""
+    fh, fw = frame.shape[:2]
+    x1 = (x - CROP_PAD_FRAC * w) * fw
+    x2 = (x + w + CROP_PAD_FRAC * w) * fw
+    y1 = (y - CROP_PAD_FRAC * h) * fh
+    y2 = (y + h + CROP_PAD_FRAC * h) * fh
+    x1, y1 = max(0, int(round(x1))), max(0, int(round(y1)))
+    x2, y2 = min(fw, int(round(x2))), min(fh, int(round(y2)))
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return None
+    crop = frame[y1:y2, x1:x2]
+    scale = CROP_LONG_EDGE / float(max(crop.shape[:2]))
+    if scale < 1.0:
+        crop = cv2.resize(crop, (max(1, round(crop.shape[1] * scale)), max(1, round(crop.shape[0] * scale))),
+                          interpolation=cv2.INTER_AREA)
+    return crop
+
+
+def source_group(stem):
+    """Photos that must stay in one split: frames of one video, or one image.
+    'clip3_frame0042' -> 'clip3_frame'; Roboflow names lose their hash first.
+    A name that is only a number is its own group."""
+    g = re.sub(r"\.rf\.[0-9a-f]+$", "", stem)
+    g = re.sub(r"_(jpe?g|png)$", "", g, flags=re.I)
+    g2 = re.sub(r"[\s_\-.]*\d+$", "", g)
+    return g2 if len(g2) >= 3 else g
 
 
 def crop_yolo(images, labels, out):
-    """YOLO dataset (class cx cy w h ..., normalised) -> one crop per dog box."""
+    """YOLO dataset (class cx cy w h ..., normalised) -> one Frame Feed style crop per dog box."""
     dst = Path(out) / "unlabelled"
     dst.mkdir(parents=True, exist_ok=True)
-    n = 0
+    rows = []
     for img_path in sorted(p for p in Path(images).rglob("*") if p.suffix.lower() in IMG_EXT):
         txt = Path(labels) / (img_path.stem + ".txt")
         if not txt.is_file():
@@ -70,24 +114,99 @@ def crop_yolo(images, labels, out):
         img = cv2.imread(str(img_path))
         if img is None:
             continue
-        h, w = img.shape[:2]
         for k, line in enumerate(txt.read_text().splitlines()):
             v = line.split()
             if len(v) < 5:
                 continue
             cx, cy, bw, bh = (float(x) for x in v[1:5])
-            px, py = bw * w * CROP_PAD_FRAC, bh * h * CROP_PAD_FRAC
-            x1, y1 = int(max(0, (cx - bw / 2) * w - px)), int(max(0, (cy - bh / 2) * h - py))
-            x2, y2 = int(min(w, (cx + bw / 2) * w + px)), int(min(h, (cy + bh / 2) * h + py))
-            if x2 - x1 < 32 or y2 - y1 < 32:
+            c = ff_crop(img, cx - bw / 2, cy - bh / 2, bw, bh)
+            if c is None or min(c.shape[:2]) < 32:
                 continue
-            c = img[y1:y2, x1:x2]
-            s = CROP_LONG_EDGE / max(c.shape[:2])
-            if s < 1:
-                c = cv2.resize(c, (round(c.shape[1] * s), round(c.shape[0] * s)), interpolation=cv2.INTER_AREA)
-            cv2.imwrite(str(dst / f"{img_path.stem}_{k}.jpg"), c, [cv2.IMWRITE_JPEG_QUALITY, 90])
-            n += 1
-    print(f"wrote {n} crops to {dst}. Sort them into {Path(out)}/sit, stand, lie, other, then pass --extra {out}")
+            name = f"{img_path.stem}_{k}.jpg"
+            cv2.imwrite(str(dst / name), c, [cv2.IMWRITE_JPEG_QUALITY, CROP_JPEG_QUALITY])
+            rows.append([name, img_path.name, source_group(img_path.stem)])
+    with open(Path(out) / "sources.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["crop", "source_image", "group"])
+        w.writerows(rows)
+    print(f"wrote {len(rows)} crops from {len({r[2] for r in rows})} source groups to {dst}. "
+          f"Check the groups in {Path(out) / 'sources.csv'} (one per video or photo), "
+          f"sort the crops into {Path(out)}/sit, stand, lie, other, then pass --extra {out}")
+
+
+def load_extra(dirs):
+    extra = []
+    for d in dirs:
+        groups = {}
+        src = Path(d) / "sources.csv"
+        if src.is_file():
+            with open(src, newline="", encoding="utf-8") as f:
+                groups = {r["crop"]: r["group"] for r in csv.DictReader(f)}
+        for c in CLASSES:
+            for p in sorted(q for q in (Path(d) / c).glob("*") if q.suffix.lower() in IMG_EXT):
+                g = groups.get(p.name) or source_group(re.sub(r"_\d+$", "", p.stem))
+                extra.append(dict(id=f"x_{Path(d).name}_{p.stem}", path=str(p), cls=c, day="", dog="",
+                                  burst=f"x_{Path(d).name}_{g}", session="", tag="", label=c,
+                                  label_by="existing", source="extra"))
+    return extra
+
+
+def split_extra(extra, val_frac, seed):
+    """-> (train, val). Whole source groups only; a group holding more than
+    half of the photos always stays in train."""
+    size = collections.Counter(i["burst"] for i in extra)
+    groups = sorted(size)
+    random.Random(seed).shuffle(groups)
+    val, got = set(), 0
+    for g in groups:
+        if got >= val_frac * len(extra):
+            break
+        if size[g] > 0.5 * len(extra):
+            continue
+        val.add(g); got += size[g]
+    return [i for i in extra if i["burst"] not in val], [i for i in extra if i["burst"] in val]
+
+
+def _newest(rows):
+    for k in ("created_at", "labeled_at", "ts"):
+        if rows and all(x.get(k) for x in rows):
+            return max(rows, key=lambda x: str(x[k]))
+    return rows[-1] if rows else None
+
+
+def _posture(row):
+    v = norm(row.get("posture"))
+    return LABEL_MAP.get(v) if isinstance(v, str) else None
+
+
+def judge_row(r, min_confidence=0.0):
+    """One labels.jsonl row -> ("keep", class) | ("drop", reason) | ("review", reason)."""
+    raw = norm(r.get("label"))
+    if raw in DROP_LABELS:
+        return "drop", "not labelled / cant_tell"
+    if raw not in LABEL_MAP:
+        return "drop", f"unknown label '{raw}'"
+    cls = LABEL_MAP[raw]
+    by = norm(r.get("label_by")) or ""
+    # The robot's own rows are what this model replaces: never read them.
+    rows = [x for x in (r.get("labels") or []) if isinstance(x, dict) and norm(x.get("source")) != "robot"]
+    mine = _newest([x for x in rows if norm(x.get("source")) == by])
+    if mine is not None:
+        if mine.get("dog_visible") is False:
+            return "drop", "dog_visible false"
+        if (mine.get("dog_count") or 0) > 1:
+            return "drop", "dog_count > 1"
+    if by == "claude" and (r.get("label_confidence") or 1.0) < min_confidence:
+        return "drop", "Claude label under --min-confidence"
+    tag = norm(r.get("tag_text")) or ""
+    if tag in TAG_MAP and TAG_MAP[tag] != cls:
+        return "review", "owner tag differs from label"
+    owner = _newest([x for x in rows if norm(x.get("source")) == "owner"])
+    claude = _newest([x for x in rows if norm(x.get("source")) == "claude"])
+    if owner is not None and claude is not None and _posture(owner) and _posture(claude) \
+            and _posture(owner) != _posture(claude):
+        return "review", "owner row differs from newest claude row"
+    return "keep", cls
 
 
 def norm(v):
@@ -98,7 +217,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--crop-yolo", nargs=3, metavar=("IMAGES", "LABELS", "OUT"))
     ap.add_argument("--export", help="relay export folder (images/ + labels.jsonl)")
-    ap.add_argument("--extra", action="append", default=[], help="folder of pose-labelled dog crops (class sub-folders); train only; repeatable")
+    ap.add_argument("--extra", action="append", default=[], help="folder of pose-labelled dog crops (class sub-folders); train / validation only; repeatable")
     ap.add_argument("--out")
     ap.add_argument("--min-stand", type=int, default=300, help="minimum RELAY stand frames")
     ap.add_argument("--min-lie", type=int, default=300, help="minimum RELAY lie frames")
@@ -107,6 +226,7 @@ def main():
     ap.add_argument("--min-confidence", type=float, default=0.0, help="leave out Claude labels below this label_confidence")
     ap.add_argument("--test-frac", type=float, default=0.20)
     ap.add_argument("--val-frac", type=float, default=0.15)
+    ap.add_argument("--extra-val-frac", type=float, default=0.10, help="share of the existing photos used for validation (whole source groups)")
     ap.add_argument("--calib", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--force", action="store_true", help="build even below the minimums (dry run only)")
@@ -127,50 +247,26 @@ def main():
 
     keep, review, dropped = [], [], collections.Counter()
     for r in rows:
-        sid, raw = str(r["sample_id"]), norm(r.get("label"))
-        if raw in DROP_LABELS:
-            dropped["not labelled / cant_tell"] += 1
-            continue
-        if raw not in LABEL_MAP:
-            dropped[f"unknown label '{raw}'"] += 1
-            continue
-        label_rows = [x for x in (r.get("labels") or []) if isinstance(x, dict)]
-        if any(x.get("dog_visible") is False for x in label_rows):
-            dropped["dog_visible false"] += 1
-            continue
-        if any((x.get("dog_count") or 0) > 1 for x in label_rows):
-            dropped["dog_count > 1"] += 1
-            continue
-        if r.get("label_by") == "claude" and (r.get("label_confidence") or 1.0) < a.min_confidence:
-            dropped["Claude label under --min-confidence"] += 1
+        sid = str(r["sample_id"])
+        status, val = judge_row(r, a.min_confidence)
+        if status == "drop":
+            dropped[val] += 1
             continue
         path = exp / "images" / f"{sid}.jpg"
         if not path.is_file():
             dropped["image file missing"] += 1
             continue
-        cls, tag = LABEL_MAP[raw], norm(r.get("tag_text")) or ""
-        item = dict(id=sid, path=str(path), cls=cls, day=str(r["day"])[:10], dog=str(r.get("dog_id") or "unknown"),
+        raw = norm(r.get("label"))
+        item = dict(id=sid, path=str(path), cls=LABEL_MAP[raw], day=str(r["day"])[:10], dog=str(r.get("dog_id") or "unknown"),
                     burst=str(r.get("burst_id") or f"single_{sid}"), session=str(r.get("session_id") or ""),
-                    tag=tag, label=raw, label_by=str(r.get("label_by") or ""), source="relay")
-        # Every posture any label row gives (owner review and Claude may both be there).
-        others = {LABEL_MAP[norm(x.get(k))] for x in label_rows for k in ("label", "posture")
-                  if norm(x.get(k)) in LABEL_MAP}
-        why = None
-        if tag in TAG_MAP and TAG_MAP[tag] != cls:
-            why = "owner tag differs from label"
-        elif others - {cls}:
-            why = "label rows differ"
-        if why:
-            review.append({**item, "why": why})      # hand review; neither trained nor tested on
+                    tag=norm(r.get("tag_text")) or "", label=raw, label_by=str(r.get("label_by") or ""), source="relay")
+        if status == "review":
+            review.append({**item, "why": val})      # hand review; neither trained nor tested on
             continue
         keep.append(item)
 
-    extra = []
-    for d in a.extra:
-        for c in CLASSES:
-            for p in sorted(q for q in (Path(d) / c).glob("*") if q.suffix.lower() in IMG_EXT):
-                extra.append(dict(id=f"x_{Path(d).name}_{p.stem}", path=str(p), cls=c, day="", dog="", burst=f"x_{p.stem}",
-                                  session="", tag="", label=c, label_by="existing", source="extra"))
+    extra_train, extra_val = split_extra(load_extra(a.extra), a.extra_val_frac, a.seed)
+    extra = extra_train + extra_val
 
     out.mkdir(parents=True, exist_ok=True)
     with open(out / "review.csv", "w", newline="", encoding="utf-8") as f:
@@ -189,7 +285,7 @@ def main():
 
     table(keep, "RELAY crops that can be used (dogs = dog selected in the app)")
     if extra:
-        table(extra, f"EXISTING photos from {a.extra} (train only)")
+        table(extra, f"EXISTING photos from {a.extra} (train and validation only; 'bursts' = source images / videos)")
     print(f"\nleft out: {dict(dropped)}; sent to hand review (review.csv): {len(review)}")
     n = collections.Counter(i["cls"] for i in keep)
     days = sorted({i["day"] for i in keep})
@@ -225,8 +321,8 @@ def main():
             break
         val_bursts.add(b); got += sum(1 for i in rest if i["burst"] == b)
     split = {"test": [i for i in keep if i["day"] in test_days],
-             "val": [i for i in rest if i["burst"] in val_bursts],
-             "train": [i for i in rest if i["burst"] not in val_bursts] + extra}
+             "val": [i for i in rest if i["burst"] in val_bursts] + extra_val,
+             "train": [i for i in rest if i["burst"] not in val_bursts] + extra_train}
     print(f"\ntest days (whole relay days): {test_days}")
     for name in ("train", "val", "test"):
         table(split[name], f"{name}: {len(split[name])} crops")

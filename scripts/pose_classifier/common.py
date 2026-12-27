@@ -19,9 +19,10 @@ LABEL_MAP = {
     "play_bow": "other", "jumping": "other", "moving": "other", "other": "other",
 }
 DROP_LABELS = {"cant_tell", None, ""}
-# Owner tag text -> class. Tags not listed here (e.g. "spin": the bursts
-# contain pauses) are not compared with the label.
-TAG_MAP = {"sit": "sit", "stand": "stand", "lie down": "lie", "lie": "lie", "down": "lie", "laydown": "lie"}
+# Owner tag text -> class. Only these three tags are compared with the label;
+# any other tag (e.g. "spin": the bursts contain pauses) is never a reason
+# for hand review.
+TAG_MAP = {"sit": "sit", "stand": "stand", "lie down": "lie"}
 
 
 def letterbox(img, size=IMG, pad=PAD_VALUE):
