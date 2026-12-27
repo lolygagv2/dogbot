@@ -393,6 +393,12 @@ class CoachingEngine:
                 behavior = event.data.get('behavior')
                 dog_name = event.data.get('dog_name')
 
+                # The pose model's one-frame "spin" is unreliable and never
+                # scores; it must not become the behavior reported for a
+                # failed cue either. Only a spin confirmed as a full turn counts.
+                if behavior == 'spin' and event.data.get('method') != 'turn':
+                    behavior = None
+
                 # Match by dog_name if available, otherwise accept any behavior
                 if behavior:
                     self.current_session.behavior_detected = behavior

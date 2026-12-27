@@ -82,6 +82,17 @@ r = it.check_trick('sit')
 check(not r.completed and r.blocked == 'cut' and it.blocked_reason() == 'cut',
       "sit at 0.92 on a box cut by the frame edge is never scored (02:21:26 case)")
 it = interp()
+it.check_trick('come')                              # the coach is watching a "come"
+for _ in range(4):
+    ev(it, 'stand', conf=0.82, bbox=CUT_BOTTOM)
+hold(it, 2.0)
+r = it.check_trick('come')
+check(r.completed and r.blocked is None and it.blocked_reason() is None,
+      "come: a standing dog cut by the frame edge (right at the robot) still succeeds (04:03:28 case)")
+it.check_trick('sit')
+ev(it, 'sit', conf=0.92, bbox=CUT_BOTTOM)
+check(it.blocked_reason() == 'cut', "the cut rule is back as soon as another trick is watched")
+it = interp()
 for _ in range(6):
     ev(it, 'sit', conf=0.92, bbox=HUGE)
 check(not it.check_trick('sit').completed and it.blocked_reason() == 'too_large',

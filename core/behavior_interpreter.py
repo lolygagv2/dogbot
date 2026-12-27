@@ -43,6 +43,9 @@ class TrickCheckResult:
 FRAME_EDGE_MARGIN_FRAC = 0.02     # box this close to a frame edge is cut by it
 MAX_BOX_AREA_FRAC = 0.60          # box covering more of the frame is too large to judge
 BLOCK_RESET_FRAMES = 2            # this many unjudgeable frames in a row drop the hold
+# "come" ends with the dog right at the robot: a box cut by the frame edge or
+# filling the frame is what success looks like, so the framing rule is off.
+FRAMING_EXEMPT_TRICKS = ('come',)
 BLOCK_RECENT_S = 1.0              # check_trick reports "blocked" this long after the last such frame
 MIN_CONFIRM_FRAMES = 3            # behavior events of the pose needed before success (spin exempt)
 
@@ -106,6 +109,7 @@ class BehaviorInterpreter:
         self._block_reason: Optional[str] = None
         self._block_time: float = 0.0
         self._block_streak: int = 0
+        self._watch_trick: Optional[str] = None   # the trick check_trick() was last asked about
         self.min_confirm_frames: int = MIN_CONFIRM_FRAMES
 
         # Target behavior: when set, the interpreter becomes "sticky" on the target.
@@ -229,7 +233,7 @@ class BehaviorInterpreter:
             block = None
             if int(dogs_in_frame or 1) >= 2 and not dog_name:
                 block = 'two_dogs'
-            elif bbox is not None and not full_turn:
+            elif bbox is not None and not full_turn and self._watch_trick not in FRAMING_EXEMPT_TRICKS:
                 block = framing_problem(bbox, frame_size[0], frame_size[1])
             if block:
                 self._block_reason = block
@@ -400,6 +404,7 @@ class BehaviorInterpreter:
         alternatives = rules.get('alternative_behaviors', [])
         hold_required = rules.get('hold_duration_sec', 1.0)
         conf_threshold = rules.get('confidence_threshold', 0.65)
+        self._watch_trick = trick_name
 
         with self._lock:
             # The dog cannot be scored right now (cut box, too close, two dogs)
