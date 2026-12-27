@@ -16,6 +16,7 @@ from core.state import get_state, SystemMode
 from services.perception.frame_feed import feed_frame as _frame_feed
 from services.ai.pose_v2 import offer_frame as _pose_v2_offer
 from services.ai.come_judge import feed_frame as _come_feed
+from services.perception.spin_clip import get_spin_clip as _get_spin_clip
 from core.store import get_store
 
 # Dual-stream configuration (R-STREAM / work order §2B):
@@ -485,9 +486,11 @@ class DetectorService:
             if self._dual_stream:
                 # One request, both streams — no extra frame latency
                 (frame, stream_frame), _md = self.camera.capture_arrays(["lores", "main"])
+                self._last_sensor_ts = (_md or {}).get('SensorTimestamp')
             else:
                 frame = self.camera.capture_array()
                 stream_frame = None  # single-stream: main frame doubles for both
+                self._last_sensor_ts = None
 
             # Apply rotation from robot config (0, 90, 180, 270 degrees clockwise)
             config = get_config()
@@ -506,6 +509,19 @@ class DetectorService:
             with self._frame_lock:
                 self._last_frame = stream_frame if stream_frame is not None else frame.copy()
                 self._last_frame_time = time.time()
+
+            # Spin clips (services/perception/spin_clip.py): the camera hands
+            # every frame to the recorder itself; here only (re)attach the hook
+            # to the current camera, and feed a camera that has no hook.
+            try:
+                sc = _get_spin_clip()
+                if sc._hooked is not self.camera:
+                    sc.hook_camera(self.camera)
+                sc.rotate_code = rotate_code
+                if sc.active and sc._hooked is None:
+                    sc.offer_loop_frame(self._last_frame, self._last_frame_time)
+            except Exception:
+                pass
 
             return frame
         except Exception as e:
@@ -1067,6 +1083,13 @@ class DetectorService:
                     # uses the chip in the gap before the next one. One
                     # attribute test otherwise; never blocks.
                     if current_mode == SystemMode.COACH:
+                        try:    # spin clip: the box found on this frame
+                            sc = _get_spin_clip()
+                            if sc.active:
+                                sc.note_boxes(dogs, (AI_RESOLUTION[1], AI_RESOLUTION[0]),
+                                              getattr(self, '_last_sensor_ts', None), self._last_frame_time)
+                        except Exception:
+                            pass
                         try:    # box size history for "come" (a few float operations)
                             _come_feed(dogs, (AI_RESOLUTION[1], AI_RESOLUTION[0]), self._last_frame_time)
                         except Exception:

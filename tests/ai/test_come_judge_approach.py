@@ -144,6 +144,38 @@ eng._come_active = False
 r = TrickCheckResult(completed=True, behavior_detected='stand', confidence=0.9)
 eng._come_apply('come', r)
 check(r.completed is True, "setting 'pose': come is judged the old way")
+
+print("retry")
+def retry_engine(trick, close):
+    cj._instance = cj.ComeJudge()
+    t = _t.time()
+    for i in range(6):
+        cj._instance.feed(d(0.8, 0.55) if close else d(0.38, 0.31), (640, 640), now=t - 1.0 + i * 0.19)
+    e = ce.CoachingEngine.__new__(ce.CoachingEngine)
+    e._come_by_approach = lambda: True
+    e.current_session = SimpleNamespace(attempt=1, trick_requested=trick, dog_name='Elsa', behavior_detected='x')
+    e.calls = []
+    e._emit_coach_progress = lambda payload: e.calls.append(('progress', payload['stage']))
+    e._log_session = lambda success: e.calls.append(('log', success))
+    e._play_audio = lambda *a, **k: e.calls.append(('audio', a[0]))
+    e.fsm_state = None
+    e._state_failure()
+    return e
+e = retry_engine('come', close=True)
+check(e.fsm_state == ce.CoachState.COOLDOWN and e.current_session.attempt == 1,
+      "come failed and the dog is now close: no second cue, the session ends")
+check(('log', False) in e.calls and ('progress', 'retry_skipped') in e.calls, "it is logged as not passed and the app is told")
+check(not any(c[0] == 'audio' for c in e.calls), "no 'no' sound for a skipped retry")
+e = retry_engine('come', close=False)
+check(e.fsm_state == ce.CoachState.RETRY_GREETING and e.current_session.attempt == 2, "dog still far: the retry is asked as before")
+e = retry_engine('sit', close=True)
+check(e.fsm_state == ce.CoachState.RETRY_GREETING, "other tricks retry as before, close or not")
+e = retry_engine('come', close=True)
+e._come_by_approach = lambda: False
+e.fsm_state = None
+e.current_session.attempt = 1
+e._state_failure()
+check(e.fsm_state == ce.CoachState.RETRY_GREETING, "setting 'pose': come retries as before")
 cj._instance = None
 
 print(f"\n{PASS} passed, {FAIL} failed")

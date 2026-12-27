@@ -825,6 +825,7 @@ class CoachingEngine:
                 pass
             self._pose_v2_begin(trick, trick_rules)
             self._come_begin(trick)
+            self._spin_clip_begin(trick)
             self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # CRITICAL: Reset behavior tracking AFTER audio finishes
@@ -894,6 +895,13 @@ class CoachingEngine:
             self._come_judge.end()
         self._pose_v2_end(result, confidence, behavior)
         try:
+            from services.perception.spin_clip import peek_spin_clip
+            sc = peek_spin_clip()
+            if sc is not None and sc.active:
+                sc.end(result, confidence, behavior)
+        except Exception as e:
+            logger.debug(f"[COACH] spin clip end failed: {e}")
+        try:
             from services.cloud.behavior_events import publish_trick_attempt
             publish_trick_attempt('coach', s.trick_requested, result, confidence=confidence,
                                   dog_id=s.dog_id, dog_name=s.dog_name, attempt=s.attempt,
@@ -944,7 +952,27 @@ class CoachingEngine:
         except Exception as e:
             logger.debug(f"[COACH] pose_v2 begin failed: {e}")
 
+    def _spin_clip_begin(self, trick: str) -> None:
+        """Spin cue: save every camera frame until the answer window ends
+        (services/perception/spin_clip.py). Records only; judges nothing."""
+        try:
+            from services.perception.spin_clip import get_spin_clip
+            s = self.current_session
+            if s is not None:
+                get_spin_clip().begin(trick, s.dog_id, s.dog_name, s.attempt)
+        except Exception as e:
+            logger.debug(f"[COACH] spin clip begin failed: {e}")
+
     def _pose_v2_watching(self) -> None:
+        try:    # spin clip: the answer window starts now
+            from services.perception.spin_clip import get_spin_clip
+            s, sc = self.current_session, get_spin_clip()
+            if s is not None:
+                if not sc.active:
+                    sc.begin(s.trick_requested, s.dog_id, s.dog_name, s.attempt)   # the cue sound was skipped
+                sc.mark_watching()
+        except Exception as e:
+            logger.debug(f"[COACH] spin clip watching failed: {e}")
         try:    # "come": the answer window starts now
             s = self.current_session
             if s is not None and s.trick_requested == 'come' and self._come_by_approach():
@@ -1227,6 +1255,19 @@ class CoachingEngine:
             self.fsm_state = CoachState.WAITING_FOR_DOG
             return
 
+        if (self.current_session.attempt == 1 and self.current_session.trick_requested == 'come'
+                and self._come_by_approach() and self._come_judge.close_now()):
+            # "come" is judged by the dog approaching: a dog already at the
+            # robot cannot pass a second cue, so do not ask it. The session
+            # ends as not passed, without the "no" sound.
+            dog_name = self.current_session.dog_name or 'dog'
+            logger.info(f"[COACH] come retry skipped: {dog_name} is already close")
+            self._emit_coach_progress({'stage': 'retry_skipped', 'trick': 'come',
+                                       'dog_name': dog_name, 'reason': 'already_close'})
+            self._log_session(success=False)
+            self.fsm_state = CoachState.COOLDOWN
+            return
+
         if self.current_session.attempt == 1:
             # First failure - give dog another chance
             dog_name = self.current_session.dog_name or 'dog'
@@ -1289,6 +1330,7 @@ class CoachingEngine:
             pass
         self._pose_v2_begin(trick, trick_rules)
         self._come_begin(trick)
+        self._spin_clip_begin(trick)
         self._play_audio(audio_file, wait=True, timeout=5.0)
 
         # Reset behavior tracking AFTER audio finishes
