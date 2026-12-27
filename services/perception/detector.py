@@ -1028,6 +1028,17 @@ class DetectorService:
                     # Process frame with dog identification
                     # Silent Guardian: skip_behavior=True (no pose analysis, no geometric
                     # classifier, no temporal voting — frees CPU for emotion classifier)
+                    # The AI frame is the stream squeezed to a square whenever
+                    # the stream is not square (720p in missions): tell the
+                    # pose rules, or every box reads 1.78x too tall.
+                    try:
+                        _mf = self._last_frame
+                        if _mf is not None and _mf.shape[1]:
+                            self.ai.geometric_classifier.aspect_scale = (
+                                (_mf.shape[0] / _mf.shape[1]) / (frame.shape[0] / frame.shape[1]))
+                    except Exception:
+                        pass
+
                     result = self.ai.process_frame_with_dogs(
                         frame, aruco_markers, skip_behavior=lightweight_ai_mode
                     )
@@ -1114,11 +1125,17 @@ class DetectorService:
                             f"Dogs last 5s: {self._heartbeat_detections}"
                         )
                     elif run_full_ai:
+                        try:
+                            _tt_n, _tt_axis = self.ai.turn_tracker.take_counts()
+                            _tt_dt = max(now - self._heartbeat_time, 1e-3)
+                            _tt = f" | Turn tracker: {_tt_n / _tt_dt:.1f} frames/s, body axis seen on {_tt_axis}/{_tt_n}"
+                        except Exception:
+                            _tt = ""
                         self.logger.info(
                             f"[AI] Pipeline active | FPS: {self.current_fps:.1f} | "
                             f"Detections last 5s: {self._heartbeat_detections} | "
                             f"Last: {self._heartbeat_last_class or 'none'} @ "
-                            f"{self._heartbeat_last_confidence*100:.0f}%"
+                            f"{self._heartbeat_last_confidence*100:.0f}%{_tt}"
                         )
                     else:
                         self.logger.info(
@@ -1148,7 +1165,13 @@ class DetectorService:
 
                 # CRITICAL: Minimum loop interval to prevent Hailo driver exhaustion
                 # Primary rate limiting is in AI controller, this is a safety backstop
-                if lightweight_ai_mode:
+                if (self._ff_window_until and time.monotonic() < self._ff_window_until
+                        and not run_full_ai and current_mode != SystemMode.MANUAL):
+                    # Frame Feed tag burst (6 s, owner-triggered): run the loop
+                    # fast enough to fill its 5-per-second slots (30 frames).
+                    # Without this Silent Guardian's 0.3 s sleep gave ~13.
+                    time.sleep(0.050)
+                elif lightweight_ai_mode:
                     # Silent Guardian: ~3 FPS — enough for dog presence/ArUco tracking,
                     # frees CPU cores for emotion classifier inference
                     time.sleep(0.300)

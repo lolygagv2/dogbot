@@ -223,7 +223,7 @@ def pose_for(d, conf=0.1, rear=True):
 
 
 ff, root = make()
-tall, flat = dog(cx=200, w=150, h=260), dog(cx=450, w=260, h=150, conf=0.8)
+tall, flat = dog(cx=200, w=100, h=400), dog(cx=450, w=260, h=150, conf=0.8)   # FR is 16:9: AI boxes are squeezed 1.78x tall
 ff._process((FR, 0.0, T0, [tall, flat], [], 'silent_guardian', None, [pose_for(tall), pose_for(flat)]))
 r = {round(x['box_conf'], 1): x for x in rows(ff)}
 check(r[0.9]['local_label'] == 'sit' and r[0.8]['local_label'] == 'lie' and r[0.9]['local_conf'] is not None,

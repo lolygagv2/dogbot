@@ -203,6 +203,13 @@ for i in KP.FRONT_PAWS:
 check(g.classify_still(_behind, bb)[::2] == ('unclear', 'from_behind'), "dog seen from behind -> unclear")
 check(g.classify(_behind, bb, 'unclear_test')[0] == 'unclear', "the live classify() path gives unclear too")
 
+# Squeezed AI frame (720p stream -> square AI frame): box shapes are put back in proportion
+_sq = _standing_dog(); _sq[:, 1] = 100 + (_sq[:, 1] - 100) * (1280 / 720)
+_bsq = (bb[0], bb[1], bb[2], 100 + (bb[3] - 100) * (1280 / 720))
+g2 = _G(); g2.aspect_scale = 720 / 1280
+check(g2.classify_still(_sq, _bsq)[:2] == g.classify_still(_standing_dog(), bb)[:2],
+      "a box squeezed 1.78x too tall reads the same pose once aspect_scale is set")
+
 # The LSTM never decides sit / lie / stand alone.
 import types as _types  # noqa: E402
 from core.ai_controller_3stage_fixed import AI3StageControllerFixed as _AI  # noqa: E402

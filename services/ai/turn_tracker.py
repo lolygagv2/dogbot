@@ -72,6 +72,16 @@ class TurnTracker:
         self._lock = threading.Lock()
         # dog_id -> {'phases': [(side, t)], 'between': [facing or None], 'mid': (|dx|, facing) or None, 'seen': t}
         self._dogs: Dict[str, Dict] = {}
+        self._n_frames = 0          # frames fed since the last take_counts()
+        self._n_axis = 0            # ... of which the body axis could be measured
+
+    def take_counts(self) -> Tuple[int, int]:
+        """(frames fed, frames with a measurable body axis) since the last
+        call. For the detector's 5 s status line: the real rate the tracker gets."""
+        with self._lock:
+            out = (self._n_frames, self._n_axis)
+            self._n_frames = self._n_axis = 0
+        return out
 
     def reset(self, dog_id: Optional[str] = None) -> None:
         with self._lock:
@@ -92,8 +102,10 @@ class TurnTracker:
             if st is None or t - st['seen'] > FORGET_S:
                 st = self._dogs[dog_id] = {'phases': [], 'between': [], 'mid': None, 'seen': t}
             st['seen'] = t
+            self._n_frames += 1
             if dx is None:
                 return False, 0.0
+            self._n_axis += 1
             phases: List[Tuple[int, float]] = st['phases']
             if abs(dx) < SIDE_MIN_FRAC:
                 # between two side-on phases: remember the most end-on frame

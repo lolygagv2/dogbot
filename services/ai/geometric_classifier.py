@@ -111,6 +111,12 @@ class GeometricClassifier:
         self._handedness_history: Dict[str, deque] = {}  # Track left/right keypoint flips
         self._lock = threading.Lock()
 
+        # The AI frame is always square. When the camera stream is not (720p
+        # outside Coach), the AI frame is that picture squeezed sideways and
+        # every box looks too tall. aspect_scale = stream height / stream
+        # width puts box shapes back in true proportions (1.0 in Coach).
+        self.aspect_scale = 1.0
+
         logger.info("GeometricClassifier initialized")
 
     def classify(self, keypoints: np.ndarray, bbox: Tuple[float, float, float, float],
@@ -129,7 +135,7 @@ class GeometricClassifier:
         x1, y1, x2, y2 = bbox
         bbox_width = max(x2 - x1, 1)
         bbox_height = max(y2 - y1, 1)
-        aspect_ratio = bbox_height / bbox_width
+        aspect_ratio = bbox_height / bbox_width * self.aspect_scale
 
         # Count confident keypoints
         if keypoints.shape[1] >= 3:
@@ -165,7 +171,7 @@ class GeometricClassifier:
         (so it can be called from any thread, for any dog, without disturbing
         the live classifier). -> (behavior, confidence, 'geometric' | 'aspect_only')."""
         x1, y1, x2, y2 = bbox
-        aspect_ratio = max(y2 - y1, 1) / max(x2 - x1, 1)
+        aspect_ratio = max(y2 - y1, 1) / max(x2 - x1, 1) * self.aspect_scale
         keypoints = np.asarray(keypoints, dtype=float)
         if keypoints.ndim == 2 and keypoints.shape[1] >= 3:
             confident_mask = keypoints[:, 2] >= self.config.min_keypoint_conf

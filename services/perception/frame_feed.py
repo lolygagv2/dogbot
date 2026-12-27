@@ -506,7 +506,7 @@ class FrameFeed:
         out.sort(key=lambda b: -b['conf'])
         return out[:FF_MAX_BOXES_PER_FRAME]
 
-    def _frame_guess(self, dogs, poses, index: int) -> Tuple[Optional[str], Optional[float]]:
+    def _frame_guess(self, dogs, poses, index: int, frame_hw=None, ai_size=None) -> Tuple[Optional[str], Optional[float]]:
         """Still-pose label (sit / stand / lie) for one box from this frame's
         keypoints: the pipeline's own geometric rules, without its vote,
         cooldown or single-frame spin. Worker thread; a few float operations,
@@ -524,6 +524,15 @@ class FrameFeed:
             import numpy as np
             geo, kpts = self._geo, np.asarray(pose.keypoints, dtype=float)
             bbox = (det.x1, det.y1, det.x2, det.y2)
+            # The AI frame is always 640x640. When the stream is not square
+            # (720p in Silent Guardian) the AI frame is that picture SQUEEZED,
+            # so boxes look 1.78x too tall. Put the points back in the
+            # stream's proportions before reading the pose.
+            if frame_hw and ai_size and ai_size[0] and ai_size[1]:
+                sx, sy = frame_hw[1] / float(ai_size[1]), frame_hw[0] / float(ai_size[0])
+                if abs(sx - sy) > 1e-3:
+                    kpts = kpts.copy(); kpts[:, 0] *= sx; kpts[:, 1] *= sy
+                    bbox = (det.x1 * sx, det.y1 * sy, det.x2 * sx, det.y2 * sy)
             label, conf, _how = geo.classify_still(kpts, bbox)
             if label == 'unclear':               # the view cannot show the pose: no guess
                 return None, None
@@ -568,7 +577,8 @@ class FrameFeed:
             # robot's guess. Sampling rules keep using the pipeline label only.
             box['guess'], box['guess_conf'] = (None, None)
             if box['label'] is None and poses:
-                box['guess'], box['guess_conf'] = self._frame_guess(dogs, poses, box['index'])
+                box['guess'], box['guess_conf'] = self._frame_guess(
+                    dogs, poses, box['index'], frame.shape[:2], ctx.get('ai_size'))
         try:
             from core.state import contract_mode
             mode = contract_mode(mode)          # one of the five contract modes
