@@ -2,10 +2,10 @@
 """Step 3 (inside the Hailo Dataflow Compiler container on the training PC):
 ONNX -> .hef for the Hailo-8, with the quantised model checked on the test days.
 
-Compiler version: the robot runs HailoRT 4.21.0. Use Dataflow Compiler 3.31.0
-(the release paired with HailoRT 4.21.0) or the 3.30.0 that built dogpose_14
-and dogdetector_14, which run on this robot today. Never a newer compiler than
-3.31.0: a .hef from a newer compiler will not load on HailoRT 4.21.0.
+Compiler version: Dataflow Compiler 3.30.0, the container that built
+dogpose_14 and dogdetector_14 (both carry "3.30.0" in their headers and run
+on the robot's HailoRT 4.21.0). Decided by Morgan, 2026-12-27. The script
+stops on any other version unless --any-compiler is given.
 
 Usage (inside the container, the work folder mounted at /app):
   python /app/compile_hef.py --onnx /app/pose_run1/pose_cls.onnx --data /app/pose_ds --out /app/pose_run1
@@ -34,15 +34,16 @@ def main():
     ap.add_argument("--data", required=True, help="folder written by prepare_dataset.py (calib.npy, test/)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", default="pose_cls")
+    ap.add_argument("--any-compiler", action="store_true")
     a = ap.parse_args()
     out = Path(a.out)
 
     import hailo_sdk_client
     from hailo_sdk_client import ClientRunner, InferenceContext
     print("Dataflow Compiler", hailo_sdk_client.__version__)
-    major, minor = (int(x) for x in hailo_sdk_client.__version__.split(".")[:2])
-    if (major, minor) > (3, 31):
-        raise SystemExit("This compiler is newer than 3.31: its .hef will not load on the robot's HailoRT 4.21.0.")
+    if not hailo_sdk_client.__version__.startswith("3.30.") and not a.any_compiler:
+        raise SystemExit("Expected Dataflow Compiler 3.30.x (the one that built dogpose_14). "
+                         "Use that container, or pass --any-compiler if Morgan has agreed another version.")
 
     runner = ClientRunner(hw_arch="hailo8")
     runner.translate_onnx_model(a.onnx, a.name, start_node_names=["input"], end_node_names=["logits"],

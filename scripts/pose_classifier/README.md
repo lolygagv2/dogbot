@@ -9,16 +9,26 @@ Model: MobileNetV2, 224x224, input = letterboxed dog crop, RGB.
 
 ## Versions
 - Robot: HailoRT 4.21.0 (`hailortcli --version`, `dpkg -l | grep hailo` on tb5).
-- Compiler: Hailo Dataflow Compiler **3.31.0** is the release paired with
-  HailoRT 4.21.0 (Hailo Model Zoo v2.15 release notes). The existing
-  `dogpose_14.hef` and `dogdetector_14.hef` carry the version string 3.30.0
-  in their headers and run on this robot, so the 3.30.0 container that built
-  them is also fine. Nothing newer than 3.31.0.
+- Compiler: **Hailo Dataflow Compiler 3.30.0**, the container that built
+  `dogpose_14.hef` and `dogdetector_14.hef` (both carry the version string
+  3.30.0 in their headers and run on this robot). Morgan's decision,
+  2026-12-27. `compile_hef.py` stops on any other version.
 - The compiler is Linux only: on Windows 11 it runs in its Docker container
   (WSL2), as it did for dogpose_14.
 
+## Data rules
+- Minimum to run: 300 relay stand, 300 relay lie, 3 relay days, 2 selected
+  dogs. Each is a setting (`--min-stand`, `--min-lie`, `--min-days`,
+  `--min-dogs`); with pose-labelled existing photos (`--extra`) fewer relay
+  crops may do. Prefer 7 or more days before trusting a result.
+- Test set: whole relay days only. Existing photos are train only.
+- Existing photos (the dogpose_14 set, Pomeranian photos) need a pose label
+  first: `--crop-yolo IMAGES LABELS OUT` cuts the dog boxes into
+  `OUT/unlabelled`; sort them into `OUT/sit`, `stand`, `lie`, `other`, then
+  pass `--extra OUT`.
+
 ## Steps (PowerShell, from this folder)
-1. Unpack the relay export (JPEGs + labels.jsonl), e.g. to `D:\wimz\relay_export`.
+1. Unpack the relay export (`images/<sample_id>.jpg` + `labels.jsonl`), e.g. to `D:\wimz\relay_export`.
 2. `python prepare_dataset.py --export D:\wimz\relay_export --out D:\wimz\pose_ds`
    Read the tables it prints (frames and distinct bursts per class) and work
    through `review.csv` (owner tag and label disagree) before training.
@@ -31,8 +41,10 @@ Model: MobileNetV2, 224x224, input = letterboxed dog crop, RGB.
 5. Send back `pose_cls.hef`, `classes.json`, `report.txt`, `quantised_report.txt`.
 
 ## Not tested
-`prepare_dataset.py` was run on the robot against a made-up export.
-`train_classifier.py` and `compile_hef.py` have never been run: the robot has
-no GPU PyTorch build, no torchvision training data and no Dataflow Compiler.
-The field names in labels.jsonl are guesses (the Frame Feed names); pass the
-real ones with the `--f-...` options.
+`prepare_dataset.py` (including `--extra` and `--crop-yolo`) was run on the
+robot against a made-up export in the relay's field layout. `train_classifier.py`
+and `compile_hef.py` have never been run: the robot has no GPU, no torchvision
+weights download and no Dataflow Compiler. Inside `labels` rows the script
+looks for `dog_visible`, `dog_count` and a posture under `label` or `posture`;
+if the rows use other names, those checks silently do nothing: look at the
+"left out" line the script prints.
