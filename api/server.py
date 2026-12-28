@@ -2131,6 +2131,30 @@ async def debug_spin_clip_test(seconds: float = 3.0, exposure_us: Optional[int] 
     return {"success": True, "folder": done and done.get('folder'), "exposure": sc.last_exposure}
 
 
+@app.post("/debug/spin_replay")
+async def debug_spin_replay(clip: str, root: str = "/data/eval/spin_v2", out: str = "/data/eval/spin_replay",
+                            realtime: bool = True):
+    """Run one saved spin clip through the spin judge (services/ai/spin_facing.py)
+    and the real chip, as LIVE would. Only while the robot is idle. Judges no
+    cue, gives no treat; writes facing.csv and spin.json under `out`."""
+    import asyncio
+    from pathlib import Path
+    from services.ai.spin_facing import get_spin_facing, replay_clip
+    from services.perception.detector import get_detector_service
+    from core.state import get_state, SystemMode
+    if get_state().get_mode() != SystemMode.IDLE:
+        return {"success": False, "error": "only while idle"}
+    sf, det = get_spin_facing(), get_detector_service()
+    d = Path(root) / Path(clip).name
+    if not (d / 'frames.csv').is_file():
+        return {"success": False, "error": f"no clip {d}"}
+    if sf._chip is None or getattr(det, 'ai', None) is None or not det.ai.model_loaded:
+        return {"success": False, "error": "chip not available (asleep, or the model is missing)"}
+    summary = await asyncio.to_thread(replay_clip, d, sf._chip.infer, Path(out),
+                                      det.ai._run_combined_inference if realtime else None, realtime)
+    return {"success": True, **summary}
+
+
 @app.get("/camera/calibration")
 async def get_camera_calibration():
     """Get current camera calibration settings"""

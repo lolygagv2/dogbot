@@ -11,8 +11,9 @@ frame it was found on, when there is one.
 How: Picamera2 calls `post_callback` for every completed frame in its own
 thread. While a clip is open the hook copies the main-stream picture and its
 timing into a queue; a writer thread turns them into JPEGs. While no clip is
-open the hook returns at once. Spin is still judged by the old rule: this only
-records.
+open the hook returns at once. This only records; while a clip is open each
+frame is also handed to the spin judge (services/ai/spin_facing.py), which
+writes facing.csv and spin.json into the clip's folder.
 
   /data/spin_clips/<UTC day>_<HHMMSS>_spin_<attempt>_<id>/
       frames/000000.jpg ...      full frames (same rotation as the video)
@@ -99,6 +100,7 @@ class SpinClip:
         self._writer: Optional[threading.Thread] = None
         self._hooked = None                               # camera object carrying our hook
         self.rotate_code = None                           # cv2 rotate code, same as the video
+        self.frame_listener = None                        # spin facing: (array, time, sensor_ts, rotated, rotate_code)
         # exposure
         self.after_restore = None                         # detector: re-apply the saved calibration
         self._exp: Optional[Dict[str, Any]] = None        # the short exposure in force
@@ -142,7 +144,10 @@ class SpinClip:
             if now - clip['t_cue'] > MAX_CLIP_S:
                 return
             md = request.get_metadata() or {}
-            self._push(clip, request.make_array('main'), now, md)
+            array = request.make_array('main')
+            self._push(clip, array, now, md)
+            if self.frame_listener is not None and not clip.get('test'):
+                self.frame_listener(array, now, md.get('SensorTimestamp'), False, self.rotate_code)
         except Exception as e:
             clip['errors'] += 1
             if clip['errors'] == 1:
@@ -259,7 +264,10 @@ class SpinClip:
         if clip is None or self._hooked is not None or frame is None:
             return
         clip['source'] = 'detection_loop'
-        self._push(clip, frame.copy(), frame_time, {}, rotated=True)
+        array = frame.copy()
+        self._push(clip, array, frame_time, {}, rotated=True)
+        if self.frame_listener is not None and not clip.get('test'):
+            self.frame_listener(array, frame_time, None, True, None)
 
     def _push(self, clip, array, now: float, md: Dict[str, Any], rotated: bool = False) -> None:
         item = (clip, clip['n_seen'], array, now, md, rotated)
@@ -332,7 +340,8 @@ class SpinClip:
             clip['t_watch'] = now if now is not None else time.time()
 
     def end(self, result: Optional[str] = None, confidence: Optional[float] = None,
-            behavior: Optional[str] = None, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+            behavior: Optional[str] = None, now: Optional[float] = None,
+            judged_by: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """The answer window is over: stop taking frames and finish the files
         (in the writer thread, so Coach does not wait)."""
         clip = self._clip
@@ -342,6 +351,7 @@ class SpinClip:
         self.restore_exposure(f"clip ended: {result}")
         clip['t_end'] = now if now is not None else time.time()
         clip['reported'] = {'result': result, 'confidence': confidence, 'behavior': behavior}
+        clip['judged_by'] = judged_by
         self._q.put((clip, None, None, None, None, None))        # end marker, may wait for room
         return {'id': clip['id'], 'folder': str(clip['dir'])}
 
@@ -406,7 +416,7 @@ class SpinClip:
             'dog_id': clip['dog_id'], 'dog_name': clip['dog_name'],
             'cue_time_utc': _iso(t_cue), 'watch_start_utc': _iso(t_watch) if t_watch else None,
             'end_time_utc': _iso(clip['t_end']), 'seconds': round(clip['t_end'] - t_cue, 2),
-            'reported': clip.get('reported'), 'judged_by': 'old spin rule (this clip only records)',
+            'reported': clip.get('reported'), 'judged_by': clip.get('judged_by') or 'old spin rule (this clip only records)',
             'source': clip['source'], 'frame_size': clip.get('size'), 'jpeg_quality': JPEG_QUALITY,
             'frames_from_camera': clip['n_seen'], 'frames_saved': clip['written'],
             'frames_dropped': clip['dropped'], 'hook_errors': clip['errors'],

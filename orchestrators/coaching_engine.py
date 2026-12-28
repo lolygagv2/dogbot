@@ -319,6 +319,13 @@ class CoachingEngine:
                 sc.end('coach_stopped')
         except Exception as e:
             logger.debug(f"[COACH] spin clip end on stop failed: {e}")
+        try:
+            from services.ai.spin_facing import peek_spin_facing
+            sf = peek_spin_facing()
+            if sf is not None and sf.active:
+                sf.end_cue('coach_stopped')
+        except Exception as e:
+            logger.debug(f"[COACH] spin facing end on stop failed: {e}")
 
         if self.engine_thread and self.engine_thread.is_alive():
             self.engine_thread.join(timeout=2.0)
@@ -901,11 +908,21 @@ class CoachingEngine:
                 pass
             self._come_judge.end()
         self._pose_v2_end(result, confidence, behavior)
+        judged_by = None
+        try:
+            from services.ai.spin_facing import peek_spin_facing
+            sf = peek_spin_facing()
+            if sf is not None and sf.active:
+                done = sf.end_cue(result, confidence, behavior)
+                if done:
+                    judged_by = f"{done['decided_by']} (spin_mode {done['mode']}; see spin.json)"
+        except Exception as e:
+            logger.debug(f"[COACH] spin facing end failed: {e}")
         try:
             from services.perception.spin_clip import peek_spin_clip
             sc = peek_spin_clip()
             if sc is not None and sc.active:
-                sc.end(result, confidence, behavior)
+                sc.end(result, confidence, behavior, judged_by=judged_by)
         except Exception as e:
             logger.debug(f"[COACH] spin clip end failed: {e}")
         try:
@@ -969,6 +986,52 @@ class CoachingEngine:
                 get_spin_clip().begin(trick, s.dog_id, s.dog_name, s.attempt)
         except Exception as e:
             logger.debug(f"[COACH] spin clip begin failed: {e}")
+        self._spin_facing_begin(trick)
+
+    # ---- spin judged by facing (services/ai/spin_facing.py) -------------
+    def _spin_facing_begin(self, trick: str) -> None:
+        """Spin cue: the facing model starts looking (setting spin_mode:
+        live = it decides, practice = notes only, off = nothing)."""
+        self._spin_mode = None
+        if trick != 'spin':
+            return
+        try:
+            from services.ai.spin_facing import peek_spin_facing
+            from services.perception.spin_clip import peek_spin_clip
+            sf, sc, s = peek_spin_facing(), peek_spin_clip(), self.current_session
+            if sf is None or s is None:
+                return
+            clip = getattr(sc, '_clip', None) if sc is not None else None
+            self._spin_mode = sf.begin_cue(s.dog_id, s.dog_name, s.attempt,
+                                           clip_dir=clip['dir'] if clip else None)
+        except Exception as e:
+            logger.debug(f"[COACH] spin facing begin failed: {e}")
+
+    def _spin_apply(self, trick: str, result) -> None:
+        """For "spin" with the LIVE setting: pass as soon as the facing rule
+        has passed. What the old rule says is noted first, whoever decides."""
+        if trick != 'spin':
+            return
+        try:
+            from services.ai.spin_facing import peek_spin_facing
+            sf = peek_spin_facing()
+            if sf is None or not sf.active:
+                return
+            sf.note_old_rule(bool(result.completed), result.behavior_detected, result.confidence)
+            verdict = sf.live_verdict()
+        except Exception:
+            verdict = None
+        if verdict is None:
+            return                       # practice / off / the model is not answering: the old rule decides
+        passed, conf = verdict
+        result.completed = bool(passed) and result.blocked != 'two_dogs'
+        result.behavior_detected = 'spin' if result.completed else None
+        result.confidence = conf if result.completed else 0.0
+        if result.completed:
+            logger.info("[COACH] spin: passed by the facing rule")
+
+    def _spin_live(self) -> bool:
+        return getattr(self, '_spin_mode', None) == 'live'
 
     def _pose_v2_watching(self) -> None:
         try:    # spin clip: the answer window starts now
@@ -980,6 +1043,15 @@ class CoachingEngine:
                 sc.mark_watching()
         except Exception as e:
             logger.debug(f"[COACH] spin clip watching failed: {e}")
+        try:    # spin facing: the answer window starts now
+            from services.ai.spin_facing import peek_spin_facing
+            s, sf = self.current_session, peek_spin_facing()
+            if s is not None and sf is not None and s.trick_requested == 'spin':
+                if not sf.active:
+                    self._spin_facing_begin('spin')          # the cue sound was skipped
+                sf.mark_watching()
+        except Exception as e:
+            logger.debug(f"[COACH] spin facing watching failed: {e}")
         try:    # "come": the answer window starts now
             s = self.current_session
             if s is not None and s.trick_requested == 'come' and self._come_by_approach():
@@ -1188,6 +1260,7 @@ class CoachingEngine:
         detection_window += self._unscorable_wait(expected_trick, dog_name)
         self._pose_v2_apply(result)      # changes nothing unless the LIVE setting is on (sit / lie down)
         self._come_apply(expected_trick, result)
+        self._spin_apply(expected_trick, result)
 
         if result.completed:
             self.current_session.success = True
@@ -1215,6 +1288,8 @@ class CoachingEngine:
             seen = result.behavior_detected or self.current_session.behavior_detected
             if expected_trick == 'come' and getattr(self, '_come_active', False):
                 seen = None              # no approach: timeout or no_dog, never "wrong pose"
+            if expected_trick == 'spin' and self._spin_live() and seen == 'spin':
+                seen = None              # the old rule's spin: the facing rule decides
             self._report_attempt(self._failure_result(seen),
                                  confidence=result.confidence if seen else None, behavior=seen)
 
@@ -1422,6 +1497,7 @@ class CoachingEngine:
         detection_window += self._unscorable_wait(expected_trick, dog_name)
         self._pose_v2_apply(result)      # changes nothing unless the LIVE setting is on (sit / lie down)
         self._come_apply(expected_trick, result)
+        self._spin_apply(expected_trick, result)
 
         if result.completed:
             self.current_session.success = True
@@ -1438,6 +1514,8 @@ class CoachingEngine:
             seen = result.behavior_detected or self.current_session.behavior_detected
             if expected_trick == 'come' and getattr(self, '_come_active', False):
                 seen = None              # no approach: timeout or no_dog, never "wrong pose"
+            if expected_trick == 'spin' and self._spin_live() and seen == 'spin':
+                seen = None              # the old rule's spin: the facing rule decides
             self._report_attempt(self._failure_result(seen),
                                  confidence=result.confidence if seen else None, behavior=seen)
 

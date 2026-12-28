@@ -275,6 +275,7 @@ class WIMZVideoTrack(VideoStreamTrack):
 
             # Status text based on mode (NO EMOJI - causes ???? in OpenCV fonts)
             status_text = ""
+            spin_text = None
             status_color = (255, 255, 255)  # Default white
 
             if mode == SystemMode.COACH:
@@ -313,6 +314,15 @@ class WIMZVideoTrack(VideoStreamTrack):
                     _v2 = _pv.latest_text() if _pv is not None else None
                     if _v2:
                         status_text = f"{status_text} | {_v2}"
+                except Exception:
+                    pass
+                # Spin cue: the way the dog faces and the degrees turned
+                try:
+                    from services.ai.spin_facing import peek_spin_facing
+                    _sf = peek_spin_facing()
+                    _spin = _sf.latest_text() if _sf is not None else None
+                    if _spin:
+                        spin_text = _spin            # its own line: too long for the first
                 except Exception:
                     pass
 
@@ -399,6 +409,15 @@ class WIMZVideoTrack(VideoStreamTrack):
                     (x, y), font, font_scale,
                     status_color, thickness, cv2.LINE_AA
                 )
+
+                # Spin cue, second line: facing and degrees turned
+                if spin_text:
+                    (sw, sh), sbase = cv2.getTextSize(spin_text, font, 0.6, 2)
+                    sx, sy = max(5, (frame_width - sw) // 2), bg_y2 + sh + 12
+                    overlay = frame.copy()
+                    cv2.rectangle(overlay, (sx - 8, sy - sh - 6), (sx + sw + 8, sy + sbase + 4), (0, 0, 0), -1)
+                    cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
+                    cv2.putText(frame, spin_text, (sx, sy), font, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
 
             frame_height, frame_width = frame.shape[:2]
             frame_time = time.strftime("%H:%M:%S")

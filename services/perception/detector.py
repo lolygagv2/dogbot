@@ -17,6 +17,8 @@ from services.perception.frame_feed import feed_frame as _frame_feed
 from services.ai.pose_v2 import offer_frame as _pose_v2_offer
 from services.ai.come_judge import feed_frame as _come_feed
 from services.perception.spin_clip import get_spin_clip as _get_spin_clip
+from services.ai.spin_facing import (note_detector_boxes as _spin_facing_boxes,
+                                     offer_camera_frame as _spin_facing_frame)
 from core.store import get_store
 
 # Dual-stream configuration (R-STREAM / work order §2B):
@@ -220,6 +222,11 @@ class DetectorService:
                         get_pose_v2().attach(self.ai)
                     except Exception as e:
                         self.logger.warning(f"pose_v2 classifier not attached: {e}")
+                    try:    # spin judged by facing: one more model on the same chip
+                        from services.ai.spin_facing import get_spin_facing
+                        get_spin_facing().attach(self.ai)
+                    except Exception as e:
+                        self.logger.warning(f"spin facing not attached: {e}")
                 else:
                     self.logger.warning("AI controller init failed - WebRTC will work, no AI processing")
             except Exception as e:
@@ -518,6 +525,7 @@ class DetectorService:
                 if sc._hooked is not self.camera:
                     sc.hook_camera(self.camera)
                     sc.after_restore = self._apply_saved_calibration
+                sc.frame_listener = _spin_facing_frame
                 sc.rotate_code = rotate_code
                 sc.guard(self.state.get_mode() == SystemMode.COACH)   # never leave the short exposure on
                 if sc.active and sc._hooked is None:
@@ -1090,6 +1098,8 @@ class DetectorService:
                             if sc.active:
                                 sc.note_boxes(dogs, (AI_RESOLUTION[1], AI_RESOLUTION[0]),
                                               getattr(self, '_last_sensor_ts', None), self._last_frame_time)
+                                _spin_facing_boxes(dogs, (AI_RESOLUTION[1], AI_RESOLUTION[0]),
+                                                   getattr(self, '_last_sensor_ts', None), self._last_frame_time)
                         except Exception:
                             pass
                         try:    # box size history for "come" (a few float operations)
