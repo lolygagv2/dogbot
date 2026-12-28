@@ -33,6 +33,15 @@ from services.media.usb_audio import set_agc
 logger = logging.getLogger(__name__)
 
 
+def _check_summary(rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The bark check's record, cut down to what travels with the bark event."""
+    if not rec:
+        return None
+    keys = ('is_bark', 'bark_score_mean', 'bark_score_max', 'top_other_label', 'top_other_score',
+            'own_noise', 'mode', 'peak_db', 'clip', 'check_mode')
+    return {k: rec.get(k) for k in keys}
+
+
 class BarkDetectorService:
     """
     Service that continuously monitors for dog barks and classifies emotions
@@ -220,6 +229,11 @@ class BarkDetectorService:
 
     def start(self):
         """Start bark detection service"""
+        try:    # history of the robot's own noise, for the bark check's notes
+            from core.audio import own_noise
+            own_noise.start()
+        except Exception as e:
+            logger.debug(f"own_noise not started: {e}")
         if not self.enabled:
             logger.warning("Cannot start - bark detection disabled")
             return
@@ -382,7 +396,11 @@ class BarkDetectorService:
                         audio_data=audio_resampled,
                         energy=audio_energy,
                         dog_id=dog_id,
-                        dog_name=dog_name
+                        dog_name=dog_name,
+                        # for the bark check's notes only (core/audio/bark_check.py)
+                        raw_audio=self.audio_buffer.raw_for(audio_chunk) if hasattr(self.audio_buffer, 'raw_for') else None,
+                        raw_rate=44100,
+                        context={'mode': current_mode.value, 'gain': getattr(self.audio_buffer, 'gain', None)}
                     )
 
                     if bark_event:
@@ -398,7 +416,8 @@ class BarkDetectorService:
                             'distance': bark_event.distance,
                             'peak_energy': bark_event.peak_energy,
                             'duration_ms': bark_event.duration_ms,
-                            'all_probabilities': {}  # Not available from BarkEvent
+                            'all_probabilities': {},  # Not available from BarkEvent
+                            'bark_check': bark_event.check,
                         }
 
                         self._handle_bark_detected(result, loudness_db, bark_event)
@@ -571,7 +590,9 @@ class BarkDetectorService:
             'timestamp': datetime.now().isoformat(),
             'visible_dogs': visible_ids,
             'dog_id': dog_id,
-            'dog_name': dog_name
+            'dog_name': dog_name,
+            # Real-bark check record (practice: for notes and bark_episode only)
+            'bark_check': _check_summary(result.get('bark_check')),
         })
 
         # Check if this emotion triggers a reward

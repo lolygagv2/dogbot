@@ -2782,6 +2782,139 @@ async def debug_latency():
     }
 
 
+# ---- bark clip listening page (relay brief 2026-12-28, N5) -----------------
+# Only when the setting bark_clip_review_enabled is true (default false).
+# Reads /data/media/bark_clips; a key press adds one line to labels.csv.
+
+def _bark_review_enabled() -> bool:
+    try:
+        from core.store import get_store
+        return str(get_store().get_setting('bark_clip_review_enabled') or '').lower() in ('true', '1', 'yes')
+    except Exception:
+        return False
+
+
+def _bark_clip_dir():
+    from core.audio import bark_check
+    return bark_check.CLIP_DIR
+
+
+_BARK_CLIPS_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Bark clips</title>
+<style>
+body{font:15px system-ui,sans-serif;margin:16px;background:#fafafa;color:#111}
+table{border-collapse:collapse;width:100%}td,th{padding:6px 10px;border-bottom:1px solid #ddd;text-align:left}
+tr.sel{background:#fff3b0}tr.B td.lab{color:#0a7a2f;font-weight:700}tr.N td.lab{color:#b00020;font-weight:700}
+tr.U td.lab{color:#666;font-weight:700}button{font-size:15px;padding:2px 10px}#help{margin:0 0 12px}
+</style></head><body>
+<h2>Bark clips</h2>
+<p id="help">Keys: <b>B</b> bark, <b>N</b> not bark, <b>U</b> unsure, arrow keys next / previous (the clip plays). __COUNT__ clips, newest first.</p>
+<audio id="player"></audio>
+<table><thead><tr><th>time (UTC)</th><th>mode</th><th>own noise</th><th>peak dB</th><th>bark score max</th>
+<th>top other</th><th>today's verdict</th><th>play</th><th>your mark</th></tr></thead><tbody id="rows"></tbody></table>
+<script>
+const clips = __CLIPS__;
+let sel = 0;
+const rows = document.getElementById('rows'), player = document.getElementById('player');
+function esc(v){return v===null||v===undefined?'':String(v).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+clips.forEach((c,i)=>{
+  const tr=document.createElement('tr'); tr.id='r'+i; if(c.label) tr.className=c.label;
+  tr.innerHTML='<td>'+esc(c.time)+'</td><td>'+esc(c.mode)+'</td><td>'+esc(c.own_noise)+'</td><td>'+esc(c.peak_db)+'</td><td>'+esc(c.bark_score_max)
+    +'</td><td>'+esc(c.top_other_label)+'</td><td>'+(c.is_bark?'bark':'not bark')+'</td><td><button data-i="'+i+'">&#9654;</button></td><td class="lab">'+esc(c.label)+'</td>';
+  tr.addEventListener('click',()=>{select(i,true);});
+  rows.appendChild(tr);
+});
+function select(i,play){
+  if(!clips.length) return;
+  sel=Math.max(0,Math.min(clips.length-1,i));
+  document.querySelectorAll('tr.sel').forEach(e=>e.classList.remove('sel'));
+  const tr=document.getElementById('r'+sel); tr.classList.add('sel'); tr.scrollIntoView({block:'nearest'});
+  if(play){player.src='/debug/bark-clips/audio/'+encodeURIComponent(clips[sel].file); player.play().catch(()=>{});}
+}
+async function mark(label){
+  if(!clips.length) return;
+  const c=clips[sel];
+  const r=await fetch('/debug/bark-clips/label',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({file:c.file,label:label})});
+  if(!r.ok){alert('not saved');return;}
+  c.label=label; const tr=document.getElementById('r'+sel); tr.className='sel '+label; tr.querySelector('.lab').textContent=label;
+  if(sel<clips.length-1) select(sel+1,true);
+}
+document.addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(k==='b'||k==='n'||k==='u'){e.preventDefault();mark(k.toUpperCase());}
+  else if(e.key==='ArrowDown'||e.key==='ArrowRight'){e.preventDefault();select(sel+1,true);}
+  else if(e.key==='ArrowUp'||e.key==='ArrowLeft'){e.preventDefault();select(sel-1,true);}
+});
+select(0,false);
+</script></body></html>"""
+
+
+@app.get("/debug/bark-clips")
+async def debug_bark_clips():
+    """Listening page for the bark check's saved clips: newest first, play, mark B / N / U."""
+    import csv as _csv
+    import json as _json
+    from fastapi.responses import HTMLResponse
+    if not _bark_review_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    from core.audio import bark_check
+    d = _bark_clip_dir()
+    labels = {}
+    try:
+        with open(d / 'labels.csv', newline='') as f:
+            for r in _csv.DictReader(f):
+                labels[r['file']] = r['label']          # the newest mark of a clip is shown
+    except OSError:
+        pass
+    clips = []
+    for r in reversed(bark_check.read_records(d)):
+        name = r.get('clip')
+        if not name or not (d / name).is_file():
+            continue
+        clips.append({'file': name, 'time': str(r.get('time', ''))[:19].replace('T', ' '), 'mode': r.get('mode'),
+                      'own_noise': r.get('own_noise'), 'peak_db': r.get('peak_db'),
+                      'bark_score_max': r.get('bark_score_max'), 'top_other_label': r.get('top_other_label'),
+                      'is_bark': bool(r.get('is_bark')), 'label': labels.get(name, '')})
+        if len(clips) >= 1000:
+            break
+    page = _BARK_CLIPS_PAGE.replace('__COUNT__', str(len(clips))) \
+        .replace('__CLIPS__', _json.dumps(clips).replace('</', '<\\/'))
+    return HTMLResponse(page)
+
+
+@app.get("/debug/bark-clips/audio/{name}")
+async def debug_bark_clip_audio(name: str):
+    import re as _re
+    from fastapi.responses import FileResponse
+    if not _bark_review_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    f = _bark_clip_dir() / name
+    if not _re.fullmatch(r'[0-9A-Za-z_.\-]+\.wav', name) or not f.is_file():
+        raise HTTPException(status_code=404, detail="no such clip")
+    return FileResponse(str(f), media_type='audio/wav')
+
+
+@app.post("/debug/bark-clips/label")
+async def debug_bark_clip_label(body: Dict[str, Any]):
+    """One key press on the listening page = one line in labels.csv (file,label,marked_at)."""
+    import csv as _csv
+    import re as _re
+    from datetime import datetime as _dt, timezone as _tz
+    if not _bark_review_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    name, label = str(body.get('file', '')), str(body.get('label', '')).upper()
+    d = _bark_clip_dir()
+    if label not in ('B', 'N', 'U') or not _re.fullmatch(r'[0-9A-Za-z_.\-]+\.wav', name) or not (d / name).is_file():
+        raise HTTPException(status_code=400, detail="file must be a saved clip and label one of B, N, U")
+    path = d / 'labels.csv'
+    new = not path.exists()
+    with open(path, 'a', newline='') as f:
+        w = _csv.writer(f)
+        if new:
+            w.writerow(['file', 'label', 'marked_at'])
+        w.writerow([name, label, _dt.now(_tz.utc).strftime('%Y-%m-%dT%H:%M:%SZ')])
+    return {"success": True, "file": name, "label": label}
+
+
 @app.get("/debug/ai-status")
 async def debug_ai_status():
     """Get AI pipeline diagnostic status"""

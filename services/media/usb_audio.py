@@ -323,6 +323,7 @@ class USBAudioService:
 
             # Track current playing file
             self._current_track = os.path.basename(full_path)
+            self._current_path = full_path      # for own_noise (cue / voice / music)
             self._is_looping = loop
             self._last_play_time = time.time()
             is_music = False

@@ -34,6 +34,7 @@ class BarkEvent:
     duration_ms: int
     emotion: Optional[str] = None
     emotion_confidence: float = 0.0
+    check: Optional[Dict[str, Any]] = None   # core/audio/bark_check.py record (None = not checked)
 
 
 class BarkDetector:
@@ -89,6 +90,8 @@ class BarkDetector:
 
         # Audio buffer for emotion classification
         self._audio_buffer: List[np.ndarray] = []
+        self._raw_buffer: List[Optional[np.ndarray]] = []
+        self._chunk_times: List[float] = []
         self._buffer_duration_ms = 3000  # Keep 3 seconds of audio
         self._sample_rate = 22050  # Expected sample rate for classifier
 
@@ -168,7 +171,9 @@ class BarkDetector:
 
     def process_audio(self, audio_data: Optional[np.ndarray], energy: float,
                      dog_id: str = None, dog_name: str = None,
-                     timestamp_ms: int = None) -> Optional[BarkEvent]:
+                     timestamp_ms: int = None, raw_audio: Optional[np.ndarray] = None,
+                     raw_rate: Optional[int] = None,
+                     context: Optional[Dict[str, Any]] = None) -> Optional[BarkEvent]:
         """
         Process audio and detect barks.
 
@@ -191,9 +196,15 @@ class BarkDetector:
         # Buffer audio for emotion classification
         if audio_data is not None:
             self._audio_buffer.append(audio_data)
+            # The same chunk before the gain (may be None) and when it arrived:
+            # for the bark check's saved clip and its own_noise stamp only.
+            self._raw_buffer.append(raw_audio)
+            self._chunk_times.append(time.time())
             # Keep only recent audio
             while len(self._audio_buffer) > 10:
                 self._audio_buffer.pop(0)
+                self._raw_buffer.pop(0)
+                self._chunk_times.pop(0)
 
         # Stage 1: Is this a bark?
         gate_result = self.gate.process_audio_chunk(energy, timestamp_ms)
@@ -222,6 +233,38 @@ class BarkDetector:
             peak_energy=gate_result['peak'],
             duration_ms=gate_result['duration_ms']
         )
+
+        # Stage 1c: real bark score (core/audio/bark_check.py, setting
+        # `bark_check`). The same YAMNet test the Coach speak trick uses, on
+        # the last 3 s heard. practice: scored, noted and saved only.
+        # live: a sound that is not a bark stops here (kept as a loud noise).
+        # Fails OPEN: no score = the sound goes on as before.
+        if self._audio_buffer:
+            try:
+                from core.audio import bark_check
+                n = min(3, len(self._audio_buffer))
+                secs = sum(len(c) for c in self._audio_buffer[-n:]) / float(self._sample_rate)
+                checked = bark_check.check(
+                    [c.copy() for c in self._audio_buffer[-n:]], self._sample_rate,
+                    extra={'distance': event.distance, 'peak_energy': round(float(event.peak_energy or 0.0), 4),
+                           'duration_ms': event.duration_ms, 'dog_name': dog_name, **(context or {})},
+                    raw_chunks=self._raw_buffer[-n:], raw_rate=raw_rate,
+                    started=self._chunk_times[-n] - secs / n if self._chunk_times else None)
+                event.check = checked
+                if checked is not None and checked['drop']:
+                    try:
+                        from core.bus import publish_audio_event
+                        publish_audio_event('loud_noise', {
+                            'loudness_db': 20 * np.log10(max(event.peak_energy or 0.0, 1e-10)),
+                            'duration_ms': event.duration_ms,
+                            'notbark_confidence': 1.0 - checked['max_bark'],
+                            'distance': event.distance,
+                        })
+                    except Exception as e:
+                        logger.debug(f"loud_noise publish failed: {e}")
+                    return None
+            except Exception as e:
+                logger.error(f"Bark check failed (emitting bark): {e}")
 
         # Stage 2: notbark veto + emotion — SYNCHRONOUS.
         # We classify BEFORE emitting the bark so a 'notbark' verdict rejects the

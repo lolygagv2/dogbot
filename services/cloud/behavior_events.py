@@ -9,6 +9,10 @@ Guardian (SG) behaviour.
 Event `data` per contract:
   bark_episode  {start, end, bark_count, peak_db, severity: low|med|high}
                 severity: low <3 barks, med 3-9, high >=10 barks or >60 s
+                + from the real-bark check (relay brief 2026-12-28), when it
+                ran: bark_score (median of the sounds' bark_score_max),
+                bark_score_max, top_other_label, top_other_score, mode,
+                barks_confirmed, barks_own_noise. bark_count is unchanged.
   intervention  {time, sg_level, kind: sound|voice|treat|music|approach,
                  episode_id, result: quiet|no_quiet}
   settle        {time, seconds_since_last_intervention, calm_seconds}
@@ -314,9 +318,12 @@ class BehaviorEventService:
                 self._ep_id = uuid7()
                 self._ep_start, self._ep_peak, self._ep_barks = now, loud, 0
                 self._ep_dogs, self._ep_dog_names = {}, {}
+                self._ep_checks, self._ep_mode = [], self._robot_mode()
             self._ep_last = now
             self._ep_peak = max(self._ep_peak, loud)
             self._ep_barks += 1
+            if isinstance(data.get('bark_check'), dict):     # real-bark check record of this sound
+                self._ep_checks.append(data['bark_check'])
             d = data.get('dog_id')
             if d:
                 self._ep_dogs[d] = self._ep_dogs.get(d, 0) + 1
@@ -329,6 +336,31 @@ class BehaviorEventService:
             get_music_triggers().on_bark_progress(ep_id, sev)
         except Exception as e:
             logger.debug(f"[BEHAVIOR-EVENTS] music trigger hook: {e}")
+
+    @staticmethod
+    def _robot_mode() -> Optional[str]:
+        try:
+            from core.state import get_state
+            return get_state().get_mode().value
+        except Exception:
+            return None
+
+    @staticmethod
+    def check_fields(checks, mode: Optional[str]) -> Dict[str, Any]:
+        """bark_episode data from the real-bark check (relay brief 2026-12-28).
+        bark_count is NOT touched: while the check is on practice it keeps
+        today's meaning. Nothing is added when no sound was checked."""
+        if not checks:
+            return {}
+        mx = sorted(float(c.get('bark_score_max') or 0.0) for c in checks)
+        n = len(mx)
+        median = mx[n // 2] if n % 2 else (mx[n // 2 - 1] + mx[n // 2]) / 2.0
+        top = max(checks, key=lambda c: float(c.get('top_other_score') or 0.0))
+        return {'bark_score': round(median, 3), 'bark_score_max': round(mx[-1], 3),
+                'top_other_label': top.get('top_other_label'), 'top_other_score': top.get('top_other_score'),
+                'mode': mode or checks[0].get('mode'),
+                'barks_confirmed': sum(1 for c in checks if c.get('is_bark')),
+                'barks_own_noise': sum(1 for c in checks if (c.get('own_noise') or 'none') != 'none')}
 
     def current_episode_id(self) -> Optional[str]:
         return self._ep_id if self._ep_start is not None else self._last_episode_id
@@ -343,6 +375,7 @@ class BehaviorEventService:
                 'bark_count': self._ep_barks, 'peak_db': round(self._ep_peak, 1),
                 'severity': bark_severity(self._ep_barks, duration),
                 'duration_s': round(duration, 1)}
+        data.update(self.check_fields(getattr(self, '_ep_checks', []), getattr(self, '_ep_mode', None)))
         self._ep_start = None
         self._last_episode_id = ep_id
         if duration < self.config.get('bark_episode_min_s', 0) and self._ep_barks < 3:

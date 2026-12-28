@@ -461,6 +461,11 @@ def peek_sound_alert_service() -> Optional[SoundAlertService]:
 # service and never raise, so they are safe on the audio and motor paths.
 
 def note_own_sound(seconds: float, reason: str = 'speaker') -> None:
+    try:    # history for the bark check's own_noise stamp (changes nothing)
+        from core.audio import own_noise
+        own_noise.note_speaker(seconds, reason)
+    except Exception:
+        pass
     svc = _instance
     if svc is not None:
         try:
@@ -479,6 +484,11 @@ def note_own_sound_ended(reason: str, tail_seconds: float = 0.0) -> None:
 
 
 def note_treat_motor(active: bool) -> None:
+    try:    # history for the bark check's own_noise stamp (changes nothing)
+        from core.audio import own_noise
+        own_noise.set_active('dispenser', bool(active))
+    except Exception:
+        pass
     svc = _instance
     if svc is not None:
         try:

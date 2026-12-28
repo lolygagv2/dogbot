@@ -116,6 +116,7 @@ class BarkAudioBufferArecord:
         self.is_recording = False
         self.record_thread = None
         self.audio_queue = queue.Queue(maxsize=5)
+        self._raw_recent = []   # (id of the chunk handed out, the same chunk before the gain)
 
         # Statistics
         self.chunks_recorded = 0
@@ -287,9 +288,12 @@ class BarkAudioBufferArecord:
                     frames = w.readframes(w.getnframes())
                     audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
-                # Apply gain
+                # Apply gain (the signal before it is kept for the bark check's saved clip)
+                raw = audio
                 audio = audio * self.gain
                 audio = np.clip(audio, -1.0, 1.0)
+                self._raw_recent.append((id(audio), raw))
+                del self._raw_recent[:-8]
 
                 os.unlink(tmp_path)
                 return audio
@@ -331,6 +335,13 @@ class BarkAudioBufferArecord:
             return self.audio_queue.get(timeout=timeout)
         except queue.Empty:
             return None
+
+    def raw_for(self, chunk) -> Optional[np.ndarray]:
+        """The microphone signal of this chunk before the gain, or None."""
+        for cid, raw in reversed(self._raw_recent):
+            if cid == id(chunk):
+                return raw
+        return None
 
     def clear_queue(self):
         """Clear all pending audio chunks"""

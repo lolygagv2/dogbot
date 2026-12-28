@@ -101,6 +101,19 @@ class YAMNetClassifier:
                 self._name_index = {n: i for i, n in enumerate(self.labels)}
             return {n: float(sc[self._name_index[n]]) for n in names if n in self._name_index}
 
+    def window_vector(self, x: np.ndarray) -> np.ndarray:
+        """All class scores for ONE window (same input as window_scores), in
+        the order of self.labels. Used by the bark check, which also wants
+        the strongest class outside the dog group."""
+        with self._lock:
+            self._load()
+            x = np.asarray(x, dtype=np.float32)
+            if len(x) < WINDOW:
+                x = np.pad(x, (0, WINDOW - len(x)))
+            self._it.set_tensor(self._in['index'], np.ascontiguousarray(x[:WINDOW], dtype=np.float32))
+            self._it.invoke()
+            return self._it.get_tensor(self._out['index']).reshape(-1, len(self.labels)).mean(0).copy()
+
     def classify_samples(self, x: np.ndarray, top_k: int = 5) -> List[Dict[str, Any]]:
         """x: float32 mono 16 kHz. Returns top_k [{label, confidence}] (mean
         score over windows). Never raises on empty input."""
